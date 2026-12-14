@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
+import re
 
 from PySide6.QtCore import Qt, Signal, Slot
 from PySide6.QtWidgets import (
@@ -116,6 +117,7 @@ class DashboardPage(QScrollArea):
         self.report_card._value_label.setTextFormat(Qt.PlainText)
         self.report_card._value_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.report_card._value_label.setWordWrap(True)
+        self.report_card._value_label.setStyleSheet("font-size: 14px;")
         for column in range(3):
             row2.setColumnStretch(column, 1)
         row2.addWidget(self.report_card, 0, 2)
@@ -198,11 +200,14 @@ class DashboardPage(QScrollArea):
                 if path.suffix.lower() == ".pdf" and path.is_file():
                     info = path.stat()
                     if info.st_size:
-                        files.append((info.st_mtime, path))
+                        files.append((info.st_mtime_ns, path == self._exports.get(folder), path))
             if files:
-                modified, self._latest_pdf = max(files)
-                name = self._latest_pdf.name
-                self.report_card.set_value(name if len(name) <= 28 else name[:14] + "…" + name[-12:])
+                modified_ns, _, self._latest_pdf = max(files)
+                modified = modified_ns / 1_000_000_000
+                # Qt won't wrap an underscore-separated name on its own. Add
+                # display-only break opportunities without changing the path.
+                name = re.sub(r"[^_]{16}|_", r"\g<0>" + "\u200b", self._latest_pdf.name)
+                self.report_card.set_value(name)
                 self.report_card.setToolTip(str(self._latest_pdf))
                 self.report_card.set_subtext(datetime.fromtimestamp(modified).strftime("Saved %d %b %Y, %H:%M"))
         except OSError:

@@ -14,8 +14,9 @@ import sys
 import unittest
 import tempfile
 from pathlib import Path
-import zlib
 import re
+
+from pypdf import PdfReader
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
@@ -61,31 +62,10 @@ class TestPdfExportTrialFiltering(unittest.TestCase):
         self.assertTrue(os.path.exists(pdf_path))
         self.assertGreater(os.path.getsize(pdf_path), 1000)
 
-        # Parse text from PDF stream objects
-        with open(pdf_path, "rb") as f:
-            pdf_bytes = f.read()
-
-        text_content = ""
-        # Match each stream ... endstream
-        for match in re.finditer(rb"stream[\r\n]+(.*?)(?:[\r\n]+endstream|\Z)", pdf_bytes, re.DOTALL):
-            stream_data = match.group(1).strip()
-            try:
-                dec = zlib.decompress(stream_data).decode("latin1", errors="ignore")
-                text_content += "\n" + dec
-            except Exception:
-                pass
-
-        # In reportlab text chunks, strings appear like (L1) Tj or (R1) Tj
-        self.assertIn("(L1)", text_content)
-        self.assertIn("(R1)", text_content)
-
-        # Unselected trials must NOT appear as labels or table headers
-        self.assertNotIn("(L2)", text_content)
-        self.assertNotIn("(R2)", text_content)
-        self.assertNotIn("(L3)", text_content)
-        self.assertNotIn("(R3)", text_content)
-        self.assertNotIn("(L4)", text_content)
-        self.assertNotIn("(R4)", text_content)
+        # Matplotlib can encode each glyph individually. Check the actual table text.
+        pages = PdfReader(pdf_path).pages
+        text = "\n".join(page.extract_text() for page in pages[4:])
+        self.assertEqual(set(re.findall(r"\b[LR]\d+\b", text)), selected)
 
     def test_explicit_trial_listing_no_range(self):
         """Exporting L1, L2, L4 and R1, R2, R4 must explicitly mention those trials without L1..L10 or R1..R10."""
@@ -100,19 +80,7 @@ class TestPdfExportTrialFiltering(unittest.TestCase):
             selected_trials=selected,
         )
 
-        with open(pdf_path, "rb") as f:
-            pdf_bytes = f.read()
-
-        text_content = ""
-        for match in re.finditer(rb"stream[\r\n]+(.*?)(?:[\r\n]+endstream|\Z)", pdf_bytes, re.DOTALL):
-            try:
-                dec = zlib.decompress(match.group(1).strip()).decode("latin1", errors="ignore")
-                text_content += "\n" + dec
-            except Exception:
-                pass
-
-        # Normalize escaped PDF string parentheses "\( ... \)" to "( ... )"
-        clean_text = text_content.replace(r"\(", "(").replace(r"\)", ")")
+        clean_text = PdfReader(pdf_path).pages[0].extract_text()
 
         # Must explicitly mention trials
         self.assertIn("Left (L1, L2, L4)", clean_text)

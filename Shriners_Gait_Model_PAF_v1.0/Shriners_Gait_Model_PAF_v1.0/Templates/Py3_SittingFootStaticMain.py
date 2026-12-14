@@ -1007,7 +1007,15 @@ class StaticSubjectCalibrationReport_Page(tk.Frame):
             InitialPath = FilePath
             
             InitialFileName = 'Static ' + TestingCondition + ' Foot ' + self.valuePatientNumber[:7] + ' ' + self.valueDataCollectionDate_Year + self.valueDataCollectionDate_Month + self.valueDataCollectionDate_Day + '.pdf'
-            StaticResultsFilename = filedialog.asksaveasfilename(initialdir = InitialPath,initialfile = InitialFileName, title = "Select Static Results File Location",filetypes = (("pdf files","*.pdf"),("all files","*.*")))
+            root = str(Path(__file__).resolve().parents[3])
+            if root not in sys.path:
+                sys.path.insert(0, root)
+            from app.utils.pdf_paths import ask_pdf_filename
+            StaticResultsFilename = ask_pdf_filename(
+                InitialPath, InitialFileName, "Select Static Results File Location", filedialog, messagebox
+            )
+            if not StaticResultsFilename:
+                return
             
             #Prepare Results Page pdf
             StaticResultsPage = canvas.Canvas(StaticResultsFilename, pagesize=letter)            

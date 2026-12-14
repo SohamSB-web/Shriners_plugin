@@ -11,6 +11,11 @@ import sys
 import os
 import xlrd
 
+_project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _project_root not in sys.path:
+    sys.path.insert(0, _project_root)
+from app.utils.pdf_paths import ask_pdf_filename
+
 # NOTE: this process is deliberately left DPI-UNAWARE. With Windows display
 # scaling (e.g. 125%), Windows then scales the entire rendered window
 # uniformly, so fonts, widgets and matplotlib graphs all stay in exact
@@ -17015,16 +17020,11 @@ class GraphsDisplay_Page(tk.Frame):
             InitialFileName = (
                 "Temporal " + str(MRN) + " " + DataCollectionDateString + ".pdf"
             )
-            FileName = filedialog.asksaveasfilename(
-                initialdir=InitialPath,
-                initialfile=InitialFileName,
-                title="Select Results File Location",
-                filetypes=(("pdf files", "*.pdf"), ("all files", "*.*")),
+            ResultsFilename = ask_pdf_filename(
+                InitialPath, InitialFileName, "Select Results File Location", filedialog, tkinter.messagebox
             )
-
-            # FileName = InitialFileName
-            ResultsFilename = os.path.join(InitialPath, FileName)
-            # print ResultsFilename
+            if not ResultsFilename:
+                return
             # Prepare Results Page pdf
             PageHandle = canvas.Canvas(ResultsFilename, pagesize=letter)
 
@@ -27224,16 +27224,11 @@ class GraphsDisplay_Page(tk.Frame):
                                 + DataCollectionDateString
                                 + ".pdf"
                             )
-                    FileName = filedialog.asksaveasfilename(
-                        initialdir=InitialPath,
-                        initialfile=InitialFileName,
-                        title="Select Results File Location",
-                        filetypes=(("pdf files", "*.pdf"), ("all files", "*.*")),
+                    ResultsFilename = ask_pdf_filename(
+                        InitialPath, InitialFileName, "Select Results File Location", filedialog, tkinter.messagebox
                     )
-
-                    # FileName = InitialFileName
-                    ResultsFilename = os.path.join(InitialPath, FileName)
-                    # print ResultsFilename
+                    if not ResultsFilename:
+                        return
                     # Prepare Results Page pdf
                     ResultsPage = canvas.Canvas(ResultsFilename, pagesize=letter)
                     # Lefts
@@ -27431,16 +27426,11 @@ class GraphsDisplay_Page(tk.Frame):
                                     + DataCollectionDateString
                                     + ".pdf"
                                 )
-                    FileName = filedialog.asksaveasfilename(
-                        initialdir=InitialPath,
-                        initialfile=InitialFileName,
-                        title="Select Results File Location",
-                        filetypes=(("pdf files", "*.pdf"), ("all files", "*.*")),
+                    ResultsFilename = ask_pdf_filename(
+                        InitialPath, InitialFileName, "Select Results File Location", filedialog, tkinter.messagebox
                     )
-
-                    # FileName = InitialFileName
-                    ResultsFilename = os.path.join(InitialPath, FileName)
-                    # print ResultsFilename
+                    if not ResultsFilename:
+                        return
                     # Prepare Results Page pdf
                     ResultsPage = canvas.Canvas(ResultsFilename, pagesize=letter)
 
@@ -27541,16 +27531,11 @@ class GraphsDisplay_Page(tk.Frame):
                     EMGRightCheckButton.place_forget()
 
                     InitialFileName = "Conditions Comparison.pdf"
-                    FileName = filedialog.asksaveasfilename(
-                        initialdir=InitialPath,
-                        initialfile=InitialFileName,
-                        title="Select Results File Location",
-                        filetypes=(("pdf files", "*.pdf"), ("all files", "*.*")),
+                    ResultsFilename = ask_pdf_filename(
+                        InitialPath, InitialFileName, "Select Results File Location", filedialog, tkinter.messagebox
                     )
-
-                    # FileName = InitialFileName
-                    ResultsFilename = os.path.join(InitialPath, FileName)
-                    # print ResultsFilename
+                    if not ResultsFilename:
+                        return
                     # Prepare Results Page pdf
                     ResultsPage = canvas.Canvas(ResultsFilename, pagesize=letter)
 

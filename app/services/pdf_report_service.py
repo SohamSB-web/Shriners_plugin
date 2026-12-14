@@ -16,12 +16,14 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import sys
 import subprocess
 import textwrap
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 import numpy as np
 import matplotlib
@@ -35,10 +37,30 @@ from matplotlib.font_manager import FontProperties
 from app.models.data_models import GCDData, PageSettings
 from app.services.gcd_service import GCDService
 from app.services.settings_service import SettingsService
+from app.services.session_organizer import get_reports_dir
+from app.utils.pdf_paths import ordered_trial_ids, pdf_output_path, report_filename
 from app.ui.charts.clinical_plots import calculate_dynamic_y_limits
 from app.ui.charts.plot_layout import availability_message, build_grid_plan
 
 logger = logging.getLogger(__name__)
+
+
+@contextmanager
+def _new_report(requested: Path):
+    """Reserve the filename exclusively, including when two exports race."""
+    while True:
+        path = pdf_output_path(requested)
+        try:
+            stream = path.open("xb")
+            break
+        except FileExistsError:
+            continue
+    try:
+        with stream, PdfPages(stream) as pdf:
+            yield path, pdf
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
 
 
 class CasePresentationPdfService:
@@ -102,7 +124,7 @@ class CasePresentationPdfService:
     def generate_report(
         cls,
         session_path: str | Path,
-        output_pdf_path: str | Path,
+        output_pdf_path: str | Path | None = None,
         trials_data: Optional[Dict[str, GCDData]] = None,
         norm_data: Optional[GCDData] = None,
         patient_info: Optional[Dict[str, str]] = None,
@@ -113,7 +135,7 @@ class CasePresentationPdfService:
 
         Args:
             session_path: Directory containing the session or path to session.xml.
-            output_pdf_path: Path where the PDF should be written.
+            output_pdf_path: Optional Save As path. Defaults to the session's Reports folder.
             trials_data: Preloaded dict of trial GCDData (e.g. {"L1": gcd, ...}).
             norm_data: Preloaded normative GCDData.
             patient_info: Optional dict with metadata keys: mrn, session_date, condition.
@@ -122,25 +144,29 @@ class CasePresentationPdfService:
         Returns:
             Absolute string path to the created PDF file.
         """
-        session_dir = Path(session_path)
+        session_dir = Path(session_path).resolve()
         if session_dir.is_file():
             session_dir = session_dir.parent
-
-        out_path = Path(output_pdf_path).resolve()
-        out_path.parent.mkdir(parents=True, exist_ok=True)
 
         gcd_svc = GCDService()
         settings_svc = SettingsService()
 
         # 1. Resolve / Load Trial GCDs
-        trials = dict(trials_data) if trials_data else {}
-        if not trials:
-            trials = cls._load_session_trials(session_dir, gcd_svc)
+        trials = trials_data
+        if trials is None:
+            trials = cls.load_session_trials(session_dir)
 
         # Filter trials if a specific selection is given
-        if selected_trials is not None:
-            sel_set = set(selected_trials)
-            trials = {k: v for k, v in trials.items() if k in sel_set}
+        ids = ordered_trial_ids(selected_trials if selected_trials is not None else trials)
+        trials = {k: trials[k] for k in ids if trials.get(k) is not None and trials[k].variable_names}
+        if not trials:
+            raise ValueError("No selected trials are available for PDF export.")
+
+        if output_pdf_path is None:
+            name = report_filename(session_dir.parent.name, session_dir.name, trials)
+            output_pdf_path = get_reports_dir(session_dir, create=False) / name
+        requested = Path(output_pdf_path)
+        requested.parent.mkdir(parents=True, exist_ok=True)
 
         # 2. Resolve / Load Normative Data
         if norm_data is None:
@@ -161,8 +187,8 @@ class CasePresentationPdfService:
         p_info = cls._resolve_patient_info(session_dir, trials, patient_info)
 
         # 4. Generate PDF Pages
-        logger.info("Generating Clinical Case Presentation PDF -> %s", out_path)
-        with PdfPages(str(out_path)) as pdf:
+        with _new_report(requested) as (out_path, pdf):
+            logger.info("Generating Clinical Case Presentation PDF -> %s", out_path)
             # Page 1: Kinematics (Left & Right)
             kin_settings = settings_svc.get_kinematics_settings()
             cls._create_plot_page(
@@ -222,32 +248,34 @@ class CasePresentationPdfService:
         return str(out_path)
 
     @classmethod
-    def _load_session_trials(cls, session_dir: Path, gcd_svc: GCDService) -> Dict[str, GCDData]:
-        """Scan directory for GCD files and map to L1..L5 / R1..R5."""
+    def load_session_trials(cls, session_dir: Path) -> Dict[str, GCDData]:
+        """Map each processed file once, matching complete trial numbers (D1 vs D10)."""
         trials: Dict[str, GCDData] = {}
         from app.services.session_organizer import find_all_gcd_files
         gcd_files = find_all_gcd_files(session_dir)
 
-        for i, f in enumerate(gcd_files):
-            stem = f.stem.lower()
+        unnumbered = []
+        for f in gcd_files:
+            if f.stem.lower().startswith(("static", "td_", "norm")):
+                continue
             try:
-                gcd = gcd_svc.read_gcd(str(f))
-                # Match "dynamic 1", "dynamic 2", etc.
-                matched = False
-                for t_num in range(1, 11):
-                    if f"dynamic {t_num}" in stem or f"d{t_num}" in stem:
-                        trials[f"L{t_num}"] = gcd
-                        trials[f"R{t_num}"] = gcd
-                        matched = True
-                        break
-                if not matched:
-                    key_l = f"L{i + 1}" if i < 10 else f"L{i}"
-                    key_r = f"R{i + 1}" if i < 10 else f"R{i}"
-                    trials[key_l] = gcd
-                    trials[key_r] = gcd
+                gcd = GCDService.read_gcd(str(f))
+                if not gcd.variable_names:
+                    continue
+                match = re.search(r"(?:dynamic|d)[ _-]*(\d+)", f.stem, re.I)
+                number = int(match[1]) if match else None
+                if number and f"L{number}" not in trials:
+                    trials[f"L{number}"] = trials[f"R{number}"] = gcd
+                else:
+                    unnumbered.append(gcd)
             except Exception as e:
                 logger.warning("Error reading GCD %s for report: %s", f, e)
 
+        number = 1
+        for gcd in unnumbered:
+            while f"L{number}" in trials:
+                number += 1
+            trials[f"L{number}"] = trials[f"R{number}"] = gcd
         return trials
 
     @classmethod
@@ -343,8 +371,9 @@ class CasePresentationPdfService:
         )
 
         # Tier 4: Explicit List of Exported Legs & Clinical Legend (Never condensed to L1..L10 / R1..R10)
-        active_l = [f"L{i}" for i in range(1, 11) if f"L{i}" in trials]
-        active_r = [f"R{i}" for i in range(1, 11) if f"R{i}" in trials]
+        ids = ordered_trial_ids(trials)
+        active_l = [key for key in ids if key.startswith("L")]
+        active_r = [key for key in ids if key.startswith("R")]
 
         legend_parts = []
         if active_l:
@@ -353,12 +382,11 @@ class CasePresentationPdfService:
         if active_r:
             r_str = ", ".join(active_r)
             legend_parts.append(f"Right ({r_str})")
-        legend_parts.append("— Solid = Trials")
-        legend_parts.append("╍╍ Dotted = Mean")
-        legend_parts.append("░ Norm (±1 SD)")
-        legend_parts.append("┆ Toe-Off")
-
+        # The per-limb summaries list every ID, paginating for large selections.
         legend_txt = "TRIALS EXPORTED:   " + "     |     ".join(legend_parts)
+        if len(legend_txt) > 145:
+            legend_txt = (f"TRIALS EXPORTED:   {len(active_l)} left, {len(active_r)} right"
+                          "   |   See temporal-spatial summaries for all trial IDs.")
         fig.text(
             0.05, 0.903,
             legend_txt,
@@ -407,13 +435,13 @@ class CasePresentationPdfService:
 
             # Gather all curves for this plot to determine dynamic y limits
             plot_y_data = []
-            for t_key in [f"L{i}" for i in range(1, 11)]:
+            for t_key in active_l:
                 gcd = trials.get(t_key)
                 if gcd and l_var and gcd.has_variable(l_var):
                     arr = GCDService.get_variable_array(gcd, l_var)
                     if arr is not None and len(arr) == 101:
                         plot_y_data.append(arr)
-            for t_key in [f"R{i}" for i in range(1, 11)]:
+            for t_key in active_r:
                 gcd = trials.get(t_key)
                 if gcd and r_var and gcd.has_variable(r_var):
                     arr = GCDService.get_variable_array(gcd, r_var)
@@ -471,7 +499,7 @@ class CasePresentationPdfService:
 
             # Plot Left Trials (Normal solid lines)
             l_traces: List[np.ndarray] = []
-            for t_key in [f"L{i}" for i in range(1, 11)]:
+            for t_key in active_l:
                 gcd = trials.get(t_key)
                 if gcd and l_var and gcd.has_variable(l_var):
                     arr = GCDService.get_variable_array(gcd, l_var)
@@ -485,7 +513,7 @@ class CasePresentationPdfService:
 
             # Plot Right Trials (Normal solid lines)
             r_traces: List[np.ndarray] = []
-            for t_key in [f"R{i}" for i in range(1, 11)]:
+            for t_key in active_r:
                 gcd = trials.get(t_key)
                 if gcd and r_var and gcd.has_variable(r_var):
                     arr = GCDService.get_variable_array(gcd, r_var)
@@ -529,6 +557,8 @@ class CasePresentationPdfService:
                 ax.set_xticklabels([])
 
         # Page Footer
+        fig.text(0.05, 0.038, "Solid = Trials     |     Dotted = Mean     |     Norm (±1 SD)     |     Toe-Off",
+                 fontsize=8, color="#18181B")
         fig.text(
             0.05, 0.02,
             "Shriners Hospitals for Children — Motion Analysis Center • Official Case Presentation",
@@ -554,10 +584,9 @@ class CasePresentationPdfService:
         p_info: Dict[str, str],
     ) -> None:
         """Paginate each limb using measured text widths, without shrinking text."""
-        active_l = [f"L{i}" for i in range(1, 11)
-                    if trials.get(f"L{i}") is not None and trials[f"L{i}"].variable_names]
-        active_r = [f"R{i}" for i in range(1, 11)
-                    if trials.get(f"R{i}") is not None and trials[f"R{i}"].variable_names]
+        ids = ordered_trial_ids(key for key, gcd in trials.items() if gcd is not None and gcd.variable_names)
+        active_l = [key for key in ids if key.startswith("L")]
+        active_r = [key for key in ids if key.startswith("R")]
         if not active_l and not active_r:
             return
 
