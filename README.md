@@ -84,6 +84,9 @@ Shriners_Plugin/
 │   └── *.py                          # Display and plotting configuration
 │
 ├── QTM-GRPC/                         # Standalone QTM gRPC integration scripts
+├── pre.bat                           # One-time Windows setup and dependency checks
+├── run.bat                           # Daily workstation launcher
+├── requirements.txt                  # Workstation and external processing packages
 │
 ├── Shriners_Gait_Model_PAF_v1.0/     # Qualisys PAF project models & AIM models
 │
@@ -107,34 +110,79 @@ Shriners_Plugin/
 
 ## Installation & Setup
 
-### 1. Prerequisites
-- Python 3.10 or 3.11 (Recommended: Conda environment `python-example`)
-- Qualisys Track Manager (QTM) with real-time protocol enabled (for live capture)
+On Windows, install Miniconda or Anaconda first. Use a writable project folder. Install Qualisys Track Manager (QTM) for live capture and export.
 
-### 2. Conda Environment
-```bash
-# Activate existing workstation environment
+**Step 1 — Initial setup:** Run [`pre.bat`](pre.bat). Wait for “Setup complete.” Internet access is needed for missing packages.
+
+**Step 2 — Launch the application:** Run [`run.bat`](run.bat). Use this launcher every day. It does not install packages or start Conda.
+
+For more control during development or troubleshooting, open an Anaconda Prompt in the project root (the folder containing `app.py`) and run these two commands in place of `run.bat`.
+
+```bat
 conda activate python-example
-
-# Or create a new environment:
-conda create -n gait-analysis python=3.10 -y
-conda activate gait-analysis
-& "C:\Program Files\Qualisys\Qualisys Track Manager\python.exe" -m pip install grpcio protobuf   grpcio-tools
-pip install PySide6 numpy scipy matplotlib reportlab pyc3d protobuf grpcio
+python app.py
 ```
 
-### 3. Environment Configuration
-Copy the template configuration file:
-```bash
-cp .env.example .env
-```
-Edit `.env` to configure your local QTM port, hardware parameters, and clinical data path (`PATIENTS_DATA_LOCATION`).
+This keeps the console open so you can read logs and tracebacks, change environment variables, and restart the app after editing the code. Run `pre.bat` once before using either launch method.
+
+### What setup does
+
+- Creates the `python-example` Conda environment with Python 3.11 if needed, or uses an existing Python 3.10/3.11 environment of that name. It checks [requirements.txt](requirements.txt), installs missing or incompatible packages, verifies imports and records the interpreter location in the ignored file `.env.python-example`.
+- Uses `ezc3d` for C3D support and `olefile` for QTM recording metadata.
+- Installs **pywin32 306 or newer** in `python-example` for the AMTI Optima exporter, `prepare_optima_export.py`. Setup verifies `pythoncom`, `pywintypes` and `StgOpenStorage`, then prints the installed pywin32 version and DLL path. The exporter uses this same external interpreter.
+- Checks NumPy, gRPC, the gRPC tools, protobuf and the generated bridge bindings separately in QTM’s bundled Python. Offline use is available when QTM is absent.
+- Copies `.env.example` to `.env` only if missing. Keep local settings and credentials out of Git. Review the template’s QTM ports and `PATIENTS_DATA_LOCATION` for integrations that use it. In the workstation, configure **Settings → File Paths → Patients Data Location** for your data folder.
+
+### Python library inventory
+
+Verified on Windows on 14 December 2026. These snapshots include all Python distributions visible to each interpreter, including indirect dependencies, packaging tools and pre-existing packages. Setup uses compatible versions from `requirements.txt` and the QTM checks in `pre.bat`. These lists record the tested machine and do not pin future installations.
+
+Each setup run refreshes two local, Git-ignored inventory files in the project folder. They contain package names and versions only, with no patient data or environment paths.
+
+#### Workstation and Optima — Conda `python-example`, Python 3.11.18
+
+Local inventory file `.env.python-example-packages.txt`. The workstation, gait engine and external AMTI export helper share this interpreter. Tkinter comes with Python and Tk. The `pywin32` distribution provides `pythoncom` and `pywintypes`. The existing `c3d` package is listed for completeness. The processing code imports `ezc3d`.
+
+| Purpose | Installed libraries and versions |
+| --- | --- |
+| Desktop UI | PySide6 6.12.1, PySide6_Addons 6.12.1, PySide6_Essentials 6.12.1, PySide6_Pdf 6.12.1.140, PySide6_WebEngine 6.12.1.140, shiboken6 6.12.1 |
+| Gait processing and data files | numpy 2.4.6, scipy 1.17.1, pandas 3.1.2, ezc3d 1.7.2, c3d 0.6.0, olefile 0.47, lxml 6.2.1, xlrd 2.0.2 |
+| Windows COM and AMTI Optima | **pywin32 312** |
+| QTM client and gRPC | qtm-rt 3.1.0, grpcio 1.86.0, grpcio-tools 1.86.0, protobuf 7.37.0 |
+| Plots and reports | matplotlib 3.11.2, reportlab 5.1.3, contourpy 1.3.3, cycler 0.12.1, fonttools 4.69.1, kiwisolver 1.5.1, pillow 13.0.0, pyparsing 3.3.3 |
+| Runtime support | charset-normalizer 3.5.3, python-dateutil 4.0.0, typing_extensions 4.16.0, tzdata 2026.6 |
+| Packaging | packaging 26.3, pip 26.2.2, setuptools 84.2.1, wheel 0.48.0 |
+
+#### QTM bundled `python.exe` — Python 3.14.3
+
+Local inventory file `.env.qtm-packages.txt`. QTM supplies its own `qtm` scripting API inside the host application. The Optima exporter runs outside that host, so setup installs pywin32 in Conda only.
+
+| Purpose | Installed libraries and versions |
+| --- | --- |
+| Bridge dependencies checked by setup | grpcio 1.86.0, grpcio-tools 1.86.0, protobuf 7.37.0, numpy 2.5.5 |
+| Runtime support | typing_extensions 4.16.0 |
+| Packaging | packaging 26.0, pip 26.0.1, setuptools 82.0.1, wheel 0.46.3 |
+
+### QTM and PAF configuration
+
+1. Enable the real-time protocol in QTM for live capture. In **Project Options → Miscellaneous → Scripting**, select Python and enable [QTM-GRPC/startup_tools.py](QTM-GRPC/startup_tools.py) from this checkout. See the [scripting notes](QTM-GRPC/README.md) for optional menus.
+2. For PAF, set **Project Options → Miscellaneous → Folder Options → Command Prompt** to `C:\Windows\System32\cmd.exe`. Keep the project’s template directory in place. The Optima export helper expects the session folder as its working directory and the local QTM HTTP scripting API on port 7979.
+3. For a nonstandard QTM installation, set the Windows environment variable `QTM_PYTHON` to the full path of its bundled `python.exe` and rerun `pre.bat`. The default is `%ProgramFiles%\Qualisys\Qualisys Track Manager\python.exe`.
+
+### Troubleshooting
+
+- If Conda is missing, run `pre.bat` from the Miniconda or Anaconda Prompt. Confirm creation if Conda prompts. If the named environment uses an unsupported Python version, have it migrated to Python 3.11 first.
+- If the exporter reports `No module named 'pythoncom'`, run `pre.bat` in the checkout used by QTM and look for the pywin32 verification message. Use the bundled Optima launcher so it reads the verified environment path. No separate `pythoncom` installation is needed.
+- For a QTM permission error, close QTM and run `pre.bat` as administrator under the same Windows account, or have IT install the QTM dependencies. A user-site installation may be invisible to QTM’s embedded interpreter.
+- Rerun `pre.bat` after moving the environment, installing QTM, changing requirements or seeing a missing dependency message. It preserves an existing `.env`. The older `req.txt` snapshots contain machine-specific build paths and are not setup inputs.
 
 ---
 
 ## Running the Application
 
-### Launching the Modern Clinical Workstation:
+For daily use, double-click **run.bat**. The commands below are optional developer entry points for the configured `python-example` environment.
+
+### Equivalent module entry point for the workstation
 ```bash
 python -m app.main
 ```
@@ -153,7 +201,7 @@ python Gait-lab-Vicon-to-QTM/GUI.py
 
 ## Testing & Quality Assurance
 
-Run the comprehensive automated test suite:
+For development, use the `python-example` environment with pytest installed. Run the comprehensive automated test suite:
 ```bash
 # Run all tests using Conda Python
 pytest tests/ -v

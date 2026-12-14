@@ -239,29 +239,17 @@ def natural_sort_key(filename: str) -> List[Any]:
     ]
 
 
-def get_session_dynamic_trials(session_dir: Path | str) -> List[Dict[str, Any]]:
-    """
-    Discover, deduplicate, and fetch metadata for all dynamic trials in a session directory.
-
-    Rules:
-    - Deduplicate by trial stem (e.g. 'Dynamic 1.qtm' and 'Dynamic 1.c3d' become one entry,
-      preferring .qtm).
-    - Sort naturally by numerical suffix (Dynamic 1, Dynamic 2, ..., Dynamic 10).
-    - Fetch frame count, frequency, and forceplate strike comment from .qtm, .c3d, and session.xml.
-    - If comments are blank, automatically detect strike leg from forceplate contact & marker kinematics.
-    """
+def list_dynamic_trial_files(session_dir: Path | str) -> List[Path]:
+    """List one file per trial, preferring QTM over C3D, without reading metadata."""
     s_dir = Path(session_dir)
     if not s_dir.is_dir():
         return []
-
-    # Parse session.xml comments for fast lookup
-    xml_comments = parse_session_xml_comments(s_dir)
 
     # Group files by stem, prioritizing .qtm over .c3d
     trials_by_stem: Dict[str, Path] = {}
     for file in s_dir.glob("Dynamic*.*"):
         sfx = file.suffix.lower()
-        if sfx in [".qtm", ".c3d"]:
+        if sfx in [".qtm", ".c3d"] and file.is_file():
             stem_key = file.stem.lower()
             if stem_key not in trials_by_stem or sfx == ".qtm":
                 trials_by_stem[stem_key] = file
@@ -270,13 +258,21 @@ def get_session_dynamic_trials(session_dir: Path | str) -> List[Dict[str, Any]]:
     if not trials_by_stem:
         for file in s_dir.glob("Gait*.*"):
             sfx = file.suffix.lower()
-            if sfx in [".qtm", ".c3d"]:
+            if sfx in [".qtm", ".c3d"] and file.is_file():
                 stem_key = file.stem.lower()
                 if stem_key not in trials_by_stem or sfx == ".qtm":
                     trials_by_stem[stem_key] = file
 
-    # Sort naturally
-    sorted_files = sorted(trials_by_stem.values(), key=lambda p: natural_sort_key(p.name))
+    return sorted(trials_by_stem.values(), key=lambda p: natural_sort_key(p.name))
+
+
+def get_session_dynamic_trials(session_dir: Path | str) -> List[Dict[str, Any]]:
+    """Discover trials and read timing, forceplate comments and strike metadata."""
+    s_dir = Path(session_dir)
+    sorted_files = list_dynamic_trial_files(s_dir)
+    if not sorted_files:
+        return []
+    xml_comments = parse_session_xml_comments(s_dir)
 
     trial_list: List[Dict[str, Any]] = []
     for file_path in sorted_files:

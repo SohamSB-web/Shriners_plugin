@@ -83,6 +83,11 @@ class DynamicAnalysisPage(QScrollArea):
 
     proceed_to_patients = Signal(str)      # session_path -> navigates to Patients & Sessions
     proceed_to_presentation = Signal(str)  # session_path (backward-compat)
+    session_changed = Signal(str)  # session directory, empty when cleared
+    trials_loaded = Signal(int)
+    processing_changed = Signal(str, str)  # task, filename
+    report_exported = Signal(str, str)
+    results_changed = Signal()
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
@@ -540,6 +545,8 @@ class DynamicAnalysisPage(QScrollArea):
         self._force_plate_configs.clear()
         self._processing_queue.clear()
         self._current_processing_file = self._session_path = ""
+        self.session_changed.emit("")
+        self.processing_changed.emit("", "")
         self._current_task_type = "dynamic"
         self._patient_mrn = self._session_date = self._last_completion_message = ""
         self._processed_success_count = self._processed_error_count = 0
@@ -585,6 +592,7 @@ class DynamicAnalysisPage(QScrollArea):
         self._calib_status_label.setText("● Static Calibration Ready" if ready else "Static calibration required")
         session_dir = self._get_session_dir()
 
+        self.session_changed.emit(str(session_dir))
         self._setup_fs_watcher(session_dir)
 
         parent_dir = session_dir.parent.name
@@ -648,6 +656,7 @@ class DynamicAnalysisPage(QScrollArea):
 
         if payload["error"]:
             logger.error("Session load failed: %s", payload["error"])
+            self.trials_loaded.emit(-1)
             self._events_badge.setText("Events: —")
             return
 
@@ -691,6 +700,8 @@ class DynamicAnalysisPage(QScrollArea):
                 self._force_plate_configs[fname] = {"left_plate": "0", "right_plate": "0"}
 
         self._update_events_summary_badge()
+        self.trials_loaded.emit(len(self._trial_rows))
+        self.results_changed.emit()
         logger.info("Loaded %d dynamic trials for session: %s", len(self._trial_rows), session_dir)
 
         if payload["has_gcds"]:
@@ -1285,6 +1296,7 @@ class DynamicAnalysisPage(QScrollArea):
             )
 
     def _on_trial_started(self, script_name: str) -> None:
+        self.processing_changed.emit(self._current_task_type, self._current_processing_file)
         self._proc_bar.setValue(20)
 
     def _on_trial_progress(self, status: ProcessingStatus) -> None:
@@ -1325,8 +1337,10 @@ class DynamicAnalysisPage(QScrollArea):
                 self._failed_trials.append(self._current_processing_file)
                 logger.error("Dynamic processing failed for %s", self._current_processing_file)
             self._last_completion_message = "✓ Processing complete — GCD files generated"
+            self.results_changed.emit()
 
         # Trigger next in queue
+        self.processing_changed.emit("queued" if self._processing_queue else "", "")
         self._schedule(400, self._process_next_in_queue)
 
     def _on_trial_error(self, err_msg: str) -> None:
@@ -1338,11 +1352,13 @@ class DynamicAnalysisPage(QScrollArea):
             if self._current_processing_file not in self._failed_trials:
                 self._failed_trials.append(self._current_processing_file)
         self._proc_status.setText(f"Error: {err_msg}")
+        self.processing_changed.emit("queued" if self._processing_queue else "", "")
         self._schedule(1000, self._process_next_in_queue)
 
     def _on_cancel_processing(self) -> None:
         self._service.cancel()
         self._processing_queue.clear()
+        self.processing_changed.emit("", "")
         self._proc_panel.setVisible(False)
         self._process_btn.setEnabled(True)
         self._auto_label_action_btn.setEnabled(True)
@@ -1397,6 +1413,7 @@ class DynamicAnalysisPage(QScrollArea):
         finally:
             QApplication.restoreOverrideCursor()
 
+        self.report_exported.emit(str(session_dir), str(pdf_path))
         msg_box = QMessageBox(self)
         msg_box.setWindowTitle("PDF Export Successful")
         msg_box.setIcon(QMessageBox.Information)
