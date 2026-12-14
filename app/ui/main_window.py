@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.models.data_models import AppSettings
+from app.services.qtm_metadata_service import list_dynamic_trial_files
 from app.services.settings_service import SettingsService
 from app.ui.pages.case_presentation_page import CasePresentationPage, NO_PRESENTATION_SELECTION, NO_PROCESSED_TRIALS
 from app.ui.pages.dashboard_page import DashboardPage
@@ -470,6 +471,14 @@ class MainWindow(QMainWindow):
 
         # Dashboard navigation
         self._dashboard.navigate_to.connect(self._navigate_to)
+        self._static_page.calibration_completed.connect(self._on_calibration_completed)
+        self._dynamic_page.session_changed.connect(self._dashboard.update_session)
+        self._dynamic_page.trials_loaded.connect(self._dashboard.update_trials)
+        self._dynamic_page.processing_changed.connect(self._dashboard.update_processing_status)
+        self._dynamic_page.results_changed.connect(self._dashboard.refresh_outputs)
+        self._dynamic_page.report_exported.connect(self._dashboard.report_exported)
+        self._presentation_page.report_exported.connect(self._dashboard.report_exported)
+        self._presentation_page.session_displayed.connect(self._dashboard.set_output_directory)
 
         # Patient selection flow
         self._patients.patient_selected.connect(self._on_patient_selected)
@@ -510,6 +519,9 @@ class MainWindow(QMainWindow):
             return
         page = self._page_map.get(page_key)
         if page:
+            if page_key == "dashboard":
+                self._dashboard.update_patient(self._patients.get_mrn() if self._patients.has_selected_patient() else "")
+                self._dashboard.refresh_outputs()
             self._pages.setCurrentWidget(page)
             self._sidebar.set_active(page_key)
             if page_key in ["static_analysis", "dynamic_analysis", "patients", "case_presentation"]:
@@ -533,6 +545,19 @@ class MainWindow(QMainWindow):
         self._status_label.setText(self._presentation_notice_message)
 
     # ── Workflow Transitions ────────────────────────────────────────
+
+    @Slot(str)
+    def _on_calibration_completed(self, session_xml: str) -> None:
+        if not session_xml or self._dynamic_page._session_path:
+            return
+        directory = Path(session_xml).parent
+        self._dashboard.update_session(str(directory), static_complete=True)
+        # Dynamic Analysis has not loaded yet. Count filenames only.
+        try:
+            self._dashboard.update_trials(len(list_dynamic_trial_files(directory)))
+        except OSError:
+            logger.warning("Unable to count dynamic trials in %s", directory, exc_info=True)
+            self._dashboard.update_trials(-1)
 
     @Slot(str, str)
     def _on_static_to_dynamic(self, session_path: str, static_file: str) -> None:
@@ -565,18 +590,25 @@ class MainWindow(QMainWindow):
                 self._redirect_from_presentation(NO_PRESENTATION_SELECTION)
         self._header.set_patient(mrn)
         self._dashboard.update_patient(mrn)
-        self._status_label.setText(f"Patient: {mrn}")
+        self._status_label.setText(f"Patient: {mrn}" if mrn else "No patient selected")
+        if not mrn:
+            # Deselecting a patient must not cancel a running analysis.
+            self._dashboard.set_output_directory("")
 
     def _on_analysis_context_selected(self, patient: str, session_dir: str, session_xml: str | None = None) -> None:
         patient_identity = os.path.normcase(str(Path(patient).resolve())) if patient and os.path.isdir(patient) else (patient.casefold() if patient else "")
         session_identity = os.path.normcase(str(Path(session_dir).resolve())) if session_dir else ""
         identity = (patient_identity, session_identity)
         if identity == self._active_analysis_context:
+            if not session_xml:
+                self._dashboard.set_output_directory(session_dir)
             return
         self._active_analysis_context = identity
         self._presentation_page.clear_session()
         self._presentation_requested_directory = ""
         self._dynamic_page.clear_session()
+        if not session_xml:
+            self._dashboard.set_output_directory(session_dir)
         self._workflow_bar.mark_completed("static_analysis", False)
         self._workflow_bar.mark_completed("dynamic_analysis", False)
 
@@ -610,7 +642,11 @@ class MainWindow(QMainWindow):
             return
 
         patient_dir = session_dir.parent
-        self._on_patient_selected(patient_dir.name)
+        if self._patients._is_data_root(patient_dir):
+            patient_dir = session_dir
+        if self._patients.has_selected_patient() and self._patients._current_patient_dir:
+            if not session_dir.is_relative_to(Path(self._patients._current_patient_dir).resolve()):
+                self._patients._clear_patient()
         self._on_analysis_context_selected(str(patient_dir), str(session_dir), xml_path)
 
     @Slot()

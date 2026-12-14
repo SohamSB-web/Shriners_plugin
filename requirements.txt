@@ -1,14 +1,17 @@
 # Third-party packages for the Shriners Plugin
 # (QTM processing scripts in Shriners_Gait_Model_PAF_v1.0 + MAC_CasePresentation app).
-# Installed automatically by install_dependencies.bat.
+# Installed in the python-example environment by pre.bat.
 #
 # Not listed here:
 #   - Standard-library modules (tkinter, json, xml, threading, subprocess, ...) ship with Python.
-#   - ezc3d is installed from conda-forge by install_dependencies.bat (more reliable than pip on Windows).
 #   - viconnexusapi is NOT on PyPI. It ships with Vicon Nexus and is only used by the
 #     Vicon-only EMG amplify scripts, so it is not needed for the QTM workflow.
 
-numpy>=1.26,<2
+numpy>=1.26,<3
+ezc3d>=1.5
+olefile>=0.47
+# AMTI Optima export uses pythoncom in the external Windows interpreter.
+pywin32>=306; sys_platform == "win32"
 scipy>=1.13
 pandas>=2.0
 matplotlib>=3.9

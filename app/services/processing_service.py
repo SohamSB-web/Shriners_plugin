@@ -186,7 +186,8 @@ class ProcessingWorker(QObject):
                 # Capture recent output lines for diagnostic info
                 if stdout_lines:
                     status.errors = stdout_lines[-15:]
-                logger.error("Script failed with code %d", return_code)
+                logger.error("%s failed with code %d%s", self.script_name, return_code,
+                             "\n" + "\n".join(status.errors) if status.errors else "")
 
             self.finished.emit(status)
 

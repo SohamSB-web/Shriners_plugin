@@ -283,6 +283,7 @@ class StaticAnalysisPage(QScrollArea):
 
     proceed_to_dynamic = Signal(str, str)  # session_xml_path, static_filename
     session_selected = Signal(str)
+    calibration_completed = Signal(str)  # session XML
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
@@ -2252,6 +2253,7 @@ class StaticAnalysisPage(QScrollArea):
         if status.step == "complete" or status.completed:
             self._progress_bar.setValue(100)
             self._update_completion_details()
+            self.calibration_completed.emit(self._session_path)
             QTimer.singleShot(300, lambda g=self._analysis_generation: self._show_completion_view() if g == self._analysis_generation else None)
         elif status.step == "error":
             self._live_status.setText("● Error")

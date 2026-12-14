@@ -13,7 +13,7 @@ import re
 import shutil
 from typing import List, Optional
 
-from PySide6.QtCore import Qt, Signal, QSize
+from PySide6.QtCore import Qt, Signal, QSize, QSignalBlocker
 from PySide6.QtGui import QFont, QIcon, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -610,6 +610,7 @@ class PatientsPage(QScrollArea):
 
         self._patients_data_root: str = ""
         self._current_patient_dir: str = ""
+        self._selected_mrn = ""
         self._loading_patient = False
         self._active_session_dir = ""
         self._discovered_patients: dict[str, str] = {}
@@ -687,6 +688,7 @@ class PatientsPage(QScrollArea):
         self.mrn_input.setPlaceholderText("Enter MRN or select above…")
         self.mrn_input.setFixedWidth(240)
         self.mrn_input.returnPressed.connect(self._on_select_patient)
+        self.mrn_input.textChanged.connect(self._on_mrn_changed)
         mrn_row.addWidget(self.mrn_input)
 
         self.select_patient_btn = QPushButton("Select Patient")
@@ -775,7 +777,10 @@ class PatientsPage(QScrollArea):
 
     def set_patients_data_root(self, root_dir: str) -> None:
         """Set the global patient data directory and scan for patient folders."""
+        previous = self._patients_data_root
         self._patients_data_root = str(root_dir).strip() if root_dir else ""
+        if self._selected_mrn and previous != self._patients_data_root and not self._is_data_root(previous):
+            self._clear_patient()
         for row in self.session_rows:
             row.default_browse_dir = self._patients_data_root
 
@@ -813,6 +818,7 @@ class PatientsPage(QScrollArea):
 
     def scan_patients(self, notify: bool = False) -> None:
         """Scan self._patients_data_root for patient directories."""
+        previous = self.patient_combo.currentData()
         self._discovered_patients.clear()
         if self._patients_data_root and os.path.isdir(self._patients_data_root):
             try:
@@ -828,7 +834,11 @@ class PatientsPage(QScrollArea):
         self.patient_combo.addItem("-- Select Patient from Data Root --", "")
         for name, p in self._discovered_patients.items():
             self.patient_combo.addItem(name, p)
+        if previous:
+            self.patient_combo.setCurrentIndex(max(0, self.patient_combo.findData(previous)))
         self.patient_combo.blockSignals(False)
+        if previous and not self.patient_combo.currentData():
+            self._clear_patient()
 
         if notify and self.isVisible():
             QMessageBox.information(
@@ -869,12 +879,41 @@ class PatientsPage(QScrollArea):
         sessions.sort(key=sort_key)
         return sessions
 
+    def _is_data_root(self, path: str) -> bool:
+        return bool(path and self._patients_data_root
+                    and Path(path).resolve() == Path(self._patients_data_root).resolve())
+
+    def _clear_patient(self) -> None:
+        self._selected_mrn = self._current_patient_dir = self._active_session_dir = ""
+        with QSignalBlocker(self.patient_combo), QSignalBlocker(self.mrn_input):
+            self.patient_combo.setCurrentIndex(0)
+            self.mrn_input.clear()
+        for row in self.session_rows:
+            row.clear_directory()
+            row.default_browse_dir = self._patients_data_root
+        self.open_dir_btn.setEnabled(False)
+        self.bottom_open_dir_btn.setEnabled(False)
+        self.show_presentation_notice("")
+        self.patient_selected.emit("")
+
+    def _on_mrn_changed(self, text: str) -> None:
+        if not self._loading_patient and (not text.strip() or
+                (Path(text.strip()).is_absolute() and self._is_data_root(text.strip()))):
+            self._clear_patient()
+
     def load_patient_by_path(self, patient_name: str, patient_path: str) -> None:
         """Load a patient from its path, discover sessions, and auto-populate session rows."""
-        if not patient_path or not os.path.isdir(patient_path):
+        if not patient_name.strip() or not patient_path or self._is_data_root(patient_path):
+            self._clear_patient()
+            return
+        if not os.path.isdir(patient_path):
             return
         patient_path = str(Path(patient_path).resolve())
+        with QSignalBlocker(self.patient_combo):
+            self.patient_combo.setCurrentIndex(max(0, self.patient_combo.findText(patient_name)))
         if self._current_patient_dir and os.path.normcase(patient_path) == os.path.normcase(self._current_patient_dir):
+            self._selected_mrn = patient_name
+            self.mrn_input.setText(patient_name)
             self.patient_selected.emit(patient_name)
             self.analysis_context_selected.emit(patient_path, self._active_session_dir)
             return
@@ -913,12 +952,23 @@ class PatientsPage(QScrollArea):
 
     def _on_session_directory_selected(self, directory):
         if not self._loading_patient:
+            if not directory or self._is_data_root(directory):
+                self._clear_patient()
+                return
             folder = Path(directory).resolve()
             if not self._current_patient_dir or not folder.is_relative_to(Path(self._current_patient_dir).resolve()):
                 owners = [Path(path).resolve() for path in self._discovered_patients.values()
                           if folder.is_relative_to(Path(path).resolve())]
                 owner = max(owners, key=lambda path: len(path.parts)) if owners else folder.parent
+                if self._is_data_root(str(owner)):
+                    owner = folder
+                if self._current_patient_dir and Path(self._current_patient_dir) != owner:
+                    for row in self.session_rows:
+                        if row.session_info.directory and not Path(row.session_info.directory).is_relative_to(owner):
+                            row.clear_directory()
                 self._current_patient_dir = str(owner)
+                with QSignalBlocker(self.patient_combo):
+                    self.patient_combo.setCurrentIndex(max(0, self.patient_combo.findText(owner.name)))
                 self.mrn_input.setText(owner.name)
                 self._selected_mrn = owner.name
                 self.patient_selected.emit(owner.name)
@@ -927,6 +977,7 @@ class PatientsPage(QScrollArea):
 
     def _on_patient_combo_selected(self, index: int) -> None:
         if index <= 0:
+            self._clear_patient()
             return
         p_name = self.patient_combo.currentText()
         p_path = self.patient_combo.currentData()
@@ -935,11 +986,10 @@ class PatientsPage(QScrollArea):
 
     def _on_select_patient(self) -> None:
         mrn = self.mrn_input.text().strip()
-        if not mrn:
-            QMessageBox.warning(
-                self, "Patient Number Required",
-                "Please enter a Patient Number or select one from the Data Root.",
-            )
+        if (not mrn or self._is_data_root(mrn) or
+                (self._patients_data_root and mrn.casefold() == Path(self._patients_data_root).name.casefold()
+                 and mrn not in self._discovered_patients)):
+            self._clear_patient()
             return
 
         matched_name = ""
@@ -951,13 +1001,10 @@ class PatientsPage(QScrollArea):
                 break
 
         if matched_path:
-            idx = self.patient_combo.findText(matched_name)
-            if idx >= 0:
-                self.patient_combo.blockSignals(True)
-                self.patient_combo.setCurrentIndex(idx)
-                self.patient_combo.blockSignals(False)
             self.load_patient_by_path(matched_name, matched_path)
         else:
+            with QSignalBlocker(self.patient_combo):
+                self.patient_combo.setCurrentIndex(0)
             if self._current_patient_dir or self.mrn_input.text().strip() != getattr(self, "_selected_mrn", ""):
                 for row in self.session_rows:
                     row.clear_directory()
@@ -998,9 +1045,13 @@ class PatientsPage(QScrollArea):
     def load_session(self, session_path: str) -> None:
         """Load an active session directory and extract patient MRN into Session 1."""
         if not session_path:
+            self._clear_patient()
             return
         p = Path(session_path)
         session_dir = str(p.parent if p.is_file() else p)
+        if self._is_data_root(session_dir):
+            self._clear_patient()
+            return
 
         # Extract MRN from directory hierarchy: .../Data/<Patient_MRN>/<Session_Date>
         parts = Path(session_dir).parts
@@ -1009,18 +1060,21 @@ class PatientsPage(QScrollArea):
             if part.lower() == "data" and i + 1 < len(parts):
                 mrn = parts[i + 1]
                 break
-        if not mrn and len(parts) >= 2:
+        if self._patients_data_root and Path(session_dir).is_relative_to(Path(self._patients_data_root)):
+            mrn = Path(session_dir).relative_to(Path(self._patients_data_root)).parts[0]
+        elif not mrn and len(parts) >= 2:
             mrn = Path(session_dir).parent.name
 
         if mrn:
+            if self._selected_mrn != mrn:
+                for row in self.session_rows:
+                    row.clear_directory()
             self._selected_mrn = mrn
             self.mrn_input.setText(mrn)
             idx = self.patient_combo.findText(mrn)
-            if idx >= 0:
-                self.patient_combo.blockSignals(True)
-                self.patient_combo.setCurrentIndex(idx)
-                self.patient_combo.blockSignals(False)
-                self._current_patient_dir = self.patient_combo.itemData(idx)
+            with QSignalBlocker(self.patient_combo):
+                self.patient_combo.setCurrentIndex(max(0, idx))
+            self._current_patient_dir = self.patient_combo.currentData() or ""
             self.open_dir_btn.setEnabled(True)
             if hasattr(self, "bottom_open_dir_btn"):
                 self.bottom_open_dir_btn.setEnabled(True)
@@ -1030,6 +1084,7 @@ class PatientsPage(QScrollArea):
             self.session_rows[0].set_directory(session_dir)
             self._active_session_dir = session_dir
             self._loading_patient = False
+        self.patient_selected.emit(mrn)
 
     def _on_open_patient_dir(self) -> None:
         """Open the patient's data folder in system file manager."""

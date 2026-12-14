@@ -305,6 +305,8 @@ class CasePresentationPage(QWidget):
     """
 
     presentation_unavailable = Signal(str)
+    session_displayed = Signal(str)
+    report_exported = Signal(str, str)
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
@@ -1140,6 +1142,7 @@ class CasePresentationPage(QWidget):
         if hasattr(self, "_smooth_scroll") and self._smooth_scroll:
             self._smooth_scroll.reset(0)
         self._update_pill_visibility()
+        self.session_displayed.emit(self._session_path)
         self._queue_session_render()
         return True
 
@@ -1288,6 +1291,7 @@ class CasePresentationPage(QWidget):
             QApplication.restoreOverrideCursor()
 
         # Prompt user with interactive options
+        self.report_exported.emit(str(default_dir), str(pdf_path))
         msg_box = QMessageBox(self)
         msg_box.setWindowTitle("PDF Export Successful")
         msg_box.setIcon(QMessageBox.Information)
