@@ -22,7 +22,6 @@ from PySide6.QtGui import QFont, QIcon
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
-    QFileDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -47,6 +46,7 @@ from app.services.event_service import (
 )
 from app.services.qtm_metadata_service import get_session_dynamic_trials
 from app.services.pdf_report_service import CasePresentationPdfService
+from app.ui.dialogs.pdf_export import choose_report_path
 from app.services.processing_service import GaitProcessingService
 from app.ui.dialogs.event_details_dialog import EventDetailsDialog
 from app.ui.theme.design_tokens import (
@@ -1369,10 +1369,9 @@ class DynamicAnalysisPage(QScrollArea):
 
     def _on_export_pdf_clicked(self) -> None:
         """Directly export complete clinical PDF report from Dynamic Analysis page."""
-        session_dir = Path(os.path.dirname(self._session_path)) if self._session_path else Path(".")
-        from app.services.session_organizer import find_all_gcd_files, get_reports_dir
-        gcds = find_all_gcd_files(session_dir)
-        if not gcds:
+        session_dir = self._get_session_dir()
+        trials = CasePresentationPdfService.load_session_trials(session_dir)
+        if not trials:
             QMessageBox.warning(
                 self,
                 "No Data Available",
@@ -1380,18 +1379,7 @@ class DynamicAnalysisPage(QScrollArea):
             )
             return
 
-        mrn = session_dir.parent.name
-        dt = session_dir.name
-        default_name = f"Gait_Analysis_Report_{mrn}_{dt}.pdf"
-        reports_dir = get_reports_dir(session_dir, create=True)
-        default_path = str(reports_dir / default_name)
-
-        save_path, _ = QFileDialog.getSaveFileName(
-            self,
-            "Save Clinical Case Presentation PDF",
-            default_path,
-            "PDF Files (*.pdf);;All Files (*.*)",
-        )
+        save_path = choose_report_path(self, session_dir, trials)
         if not save_path:
             return
 
@@ -1400,6 +1388,7 @@ class DynamicAnalysisPage(QScrollArea):
             pdf_path = CasePresentationPdfService.generate_report(
                 session_path=session_dir,
                 output_pdf_path=save_path,
+                trials_data=trials,
             )
         except Exception as e:
             QApplication.restoreOverrideCursor()

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from pathlib import Path
 from typing import Dict, List, Optional, Set
 
@@ -39,6 +40,7 @@ from PySide6.QtWidgets import (
 from app.models.data_models import GCDData, PageSettings, SessionInfo
 from app.services.gcd_service import GCDService
 from app.services.pdf_report_service import CasePresentationPdfService
+from app.ui.dialogs.pdf_export import choose_report_path
 from app.services.settings_service import SettingsService
 from app.ui.charts.clinical_plots import MultiPlotGrid
 from app.ui.charts.plot_layout import availability_message, build_grid_plan, limbs_for_side
@@ -1172,14 +1174,12 @@ class CasePresentationPage(QWidget):
                 if gcd is None:
                     continue
                 stem = gcd_path.stem.lower()
-                matched = False
-                for t_num in range(1, 11):
-                    if f"dynamic {t_num}" in stem or f"d{t_num}" in stem:
-                        self._trial_data[f"L{t_num}"] = gcd
-                        self._trial_data[f"R{t_num}"] = gcd
-                        matched = True
-                        break
-                if not matched:
+                match = re.search(r"(?:dynamic|d)[ _-]*(\d+)", stem)
+                if match:
+                    t_num = int(match[1])
+                    self._trial_data[f"L{t_num}"] = gcd
+                    self._trial_data[f"R{t_num}"] = gcd
+                else:
                     key = f"L{i + 1}" if i < 10 else f"R{i - 9}"
                     self._trial_data[key] = gcd
             except Exception as e:
@@ -1248,24 +1248,9 @@ class CasePresentationPage(QWidget):
 
         filtered_trials = {k: self._trial_data[k] for k in selected_keys}
 
-        default_name = "Gait_Analysis_Report.pdf"
-        if self._session_path:
-            p = Path(self._session_path)
-            mrn = p.parent.name if p.is_dir() else p.parent.parent.name
-            dt = p.name if p.is_dir() else p.parent.name
-            trial_summary = "_".join(sorted(selected_keys, key=lambda x: (x[0], int(x[1:]))))
-            default_name = f"Gait_Analysis_Report_{mrn}_{dt}_{trial_summary}.pdf"
+        p = Path(self._session_path or os.getcwd())
         default_dir = p if p.is_dir() else p.parent
-        from app.services.session_organizer import get_reports_dir
-        reports_dir = get_reports_dir(default_dir, create=True)
-        default_path = str(reports_dir / default_name)
-
-        save_path, _ = QFileDialog.getSaveFileName(
-            self,
-            "Save Clinical Case Presentation PDF",
-            default_path,
-            "PDF Files (*.pdf);;All Files (*.*)",
-        )
+        save_path = choose_report_path(self, default_dir, selected_keys)
         if not save_path:
             return
 

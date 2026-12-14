@@ -853,7 +853,8 @@ class _filedialog:
 
     @staticmethod
     def asksaveasfilename(**kw):
-        fname, _ = QFileDialog.getSaveFileName(None, "Save File")
+        initial = _os.path.join(kw.get("initialdir", ""), kw.get("initialfile", ""))
+        fname, _ = QFileDialog.getSaveFileName(None, kw.get("title", "Save File"), initial)
         return fname
 
 
