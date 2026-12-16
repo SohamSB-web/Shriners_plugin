@@ -471,6 +471,16 @@ class MainWindow(QMainWindow):
         # Dashboard navigation
         self._dashboard.navigate_to.connect(self._navigate_to)
 
+        # Live session overview (in-memory; resets when the app restarts)
+        self._static_page.session_selected.connect(self._dashboard.update_session)
+        self._static_page.calibration_state.connect(self._dashboard.update_calibration)
+        self._dynamic_page.trials_summary.connect(self._dashboard.update_dynamic_trials)
+        self._dynamic_page.processing_state.connect(self._dashboard.update_processing)
+        self._dynamic_page.report_exported.connect(self._dashboard.add_report)
+        self._presentation_page.presentation_loaded.connect(self._dashboard.update_presentation)
+        self._presentation_page.view_changed.connect(self._dashboard.update_analysis_view)
+        self._presentation_page.report_exported.connect(self._dashboard.add_report)
+
         # Patient selection flow
         self._patients.patient_selected.connect(self._on_patient_selected)
         self._patients.analysis_context_selected.connect(self._on_analysis_context_selected)
@@ -564,7 +574,9 @@ class MainWindow(QMainWindow):
             if self._pages.currentWidget() is self._presentation_page:
                 self._redirect_from_presentation(NO_PRESENTATION_SELECTION)
         self._header.set_patient(mrn)
-        self._dashboard.update_patient(mrn)
+        if mrn != getattr(self, "_dashboard_patient", None):
+            self._dashboard_patient = mrn
+            self._dashboard.update_patient(mrn)
         self._status_label.setText(f"Patient: {mrn}")
 
     def _on_analysis_context_selected(self, patient: str, session_dir: str, session_xml: str | None = None) -> None:
@@ -574,6 +586,8 @@ class MainWindow(QMainWindow):
         if identity == self._active_analysis_context:
             return
         self._active_analysis_context = identity
+        if session_dir:
+            self._dashboard.update_session(session_dir)
         self._presentation_page.clear_session()
         self._presentation_requested_directory = ""
         self._dynamic_page.clear_session()

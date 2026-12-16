@@ -33,6 +33,7 @@ from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.font_manager import FontProperties
 
 from app.models.data_models import GCDData, PageSettings
+from app.services.clinical_reference import long_path, resolve_norm_reference, short_path
 from app.services.gcd_service import GCDService
 from app.services.settings_service import SettingsService
 from app.ui.charts.clinical_plots import calculate_dynamic_y_limits
@@ -126,8 +127,9 @@ class CasePresentationPdfService:
         if session_dir.is_file():
             session_dir = session_dir.parent
 
-        out_path = Path(output_pdf_path).resolve()
-        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path = Path(os.path.abspath(str(output_pdf_path)))
+        # Patient folders are deep; "\?\" paths let Windows write past MAX_PATH (260 chars).
+        os.makedirs(long_path(out_path.parent), exist_ok=True)
 
         gcd_svc = GCDService()
         settings_svc = SettingsService()
@@ -144,25 +146,21 @@ class CasePresentationPdfService:
 
         # 2. Resolve / Load Normative Data
         if norm_data is None:
-            # Same candidates as the Case Presentation page; only TD_Run_Ave.GCD
-            # ships in MAC_CasePresentation, so TD_Ave.GCD alone left the
-            # standalone export without normative bands.
-            norm_dir = Path(__file__).resolve().parent.parent.parent / "MAC_CasePresentation"
-            for norm_file in (norm_dir / "TD_Run_Ave.GCD", norm_dir / "TD_Ave.GCD"):
-                if not norm_file.is_file():
-                    continue
+            # Walking norm unless the session is a run; never the other activity's norm.
+            activity = (patient_info or {}).get("activity", "")
+            ref = resolve_norm_reference(activity, settings_svc.load_app_settings())
+            if ref.path:
                 try:
-                    norm_data = gcd_svc.read_gcd(str(norm_file))
-                    break
+                    norm_data = gcd_svc.read_gcd(str(ref.path))
                 except Exception as e:
-                    logger.warning("Could not load normative data: %s", e)
+                    logger.warning("Could not load normative data %s: %s", ref.path, e)
 
         # 3. Resolve Patient Info
         p_info = cls._resolve_patient_info(session_dir, trials, patient_info)
 
         # 4. Generate PDF Pages
         logger.info("Generating Clinical Case Presentation PDF -> %s", out_path)
-        with PdfPages(str(out_path)) as pdf:
+        with open(long_path(out_path), "wb") as pdf_file, PdfPages(pdf_file) as pdf:
             # Page 1: Kinematics (Left & Right)
             kin_settings = settings_svc.get_kinematics_settings()
             cls._create_plot_page(
@@ -769,14 +767,14 @@ class CasePresentationPdfService:
     @staticmethod
     def open_pdf(pdf_path: str | Path) -> bool:
         """Open generated PDF with the default system application."""
-        p = Path(pdf_path).resolve()
-        if not p.is_file():
+        p = Path(os.path.abspath(str(pdf_path)))
+        if not os.path.isfile(long_path(p)):
             logger.error("PDF file not found: %s", p)
             return False
 
         try:
             if sys.platform == "win32":
-                os.startfile(str(p))
+                os.startfile(short_path(p))
             elif sys.platform == "darwin":
                 subprocess.Popen(["open", str(p)])
             else:
@@ -789,10 +787,10 @@ class CasePresentationPdfService:
     @staticmethod
     def open_containing_folder(file_path: str | Path) -> bool:
         """Open Windows Explorer / File manager highlighting the file."""
-        p = Path(file_path).resolve()
+        p = Path(os.path.abspath(str(file_path)))
         try:
             if sys.platform == "win32":
-                subprocess.Popen(f'explorer /select,"{p}"')
+                subprocess.Popen(f'explorer /select,"{short_path(p)}"')
             elif sys.platform == "darwin":
                 subprocess.Popen(["open", "-R", str(p)])
             else:

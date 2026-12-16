@@ -37,6 +37,12 @@ from PySide6.QtWidgets import (
 )
 
 from app.models.data_models import GCDData, PageSettings, SessionInfo
+from app.services.clinical_reference import (
+    describe_foreign_trials,
+    foreign_calibration_trials,
+    norm_toe_off,
+    resolve_norm_reference,
+)
 from app.services.gcd_service import GCDService
 from app.services.pdf_report_service import CasePresentationPdfService
 from app.services.settings_service import SettingsService
@@ -298,6 +304,25 @@ class PresentationSidebar(QFrame):
         self._on_side_clicked("LR")
 
 
+def _trial_summary(keys) -> str:
+    """Compact trial list for file names: {L1,L2,L3,R7,R8} -> 'L1-3_R7-8'."""
+    parts = []
+    for side in ("L", "R"):
+        nums = sorted(int(k[1:]) for k in keys if k[:1] == side and k[1:].isdigit())
+        if not nums:
+            continue
+        runs, start, prev = [], nums[0], nums[0]
+        for n in nums[1:] + [None]:
+            if n is not None and n == prev + 1:
+                prev = n
+                continue
+            runs.append(f"{start}-{prev}" if prev > start else f"{start}")
+            if n is not None:
+                start = prev = n
+        parts.append(side + "+".join(runs))
+    return "_".join(parts)
+
+
 class CasePresentationPage(QWidget):
     """
     Unified MAC Case Presentation Workspace.
@@ -305,6 +330,9 @@ class CasePresentationPage(QWidget):
     """
 
     presentation_unavailable = Signal(str)
+    presentation_loaded = Signal(str, int, int)  # session dir, left trials, right trials
+    view_changed = Signal(str, str)  # category title, side title
+    report_exported = Signal(str)  # pdf path
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
@@ -318,6 +346,8 @@ class CasePresentationPage(QWidget):
         self._current_side = "LR"
         self._trial_data: Dict[str, GCDData] = {}
         self._norm_data: Optional[GCDData] = None
+        self._norm_ref = None
+        self._foreign_trials: Dict[str, str] = {}
         self._active_trial_filter: Set[str] = {
             f"L{i}" for i in range(1, 11)
         } | {
@@ -461,6 +491,16 @@ class CasePresentationPage(QWidget):
         top_row.addWidget(self._pdf_btn)
 
         header_card_layout.addLayout(top_row)
+
+        # Data-quality warnings (missing norm, trials processed with another session's calibration)
+        self._data_notice = QLabel("")
+        self._data_notice.setWordWrap(True)
+        self._data_notice.setStyleSheet(
+            "background: #FEF3C7; color: #92400E; border: 1px solid #F59E0B; "
+            "border-radius: 4px; padding: 6px 10px; font-size: 11px; font-weight: 600;"
+        )
+        self._data_notice.hide()
+        header_card_layout.addWidget(self._data_notice)
 
         # ── Trial Filter Pills & Batch Controls ───────────────────
         self._pill_buttons: Dict[str, QPushButton] = {}
@@ -897,23 +937,33 @@ class CasePresentationPage(QWidget):
         self._plot_grid.apply_theme(palette, dark)
         self._refresh_plots(show_overlay=False)
 
-    def _load_default_norm(self) -> None:
-        """Attempt to load default normative data file."""
-        candidates = [
-            Path(__file__).resolve().parent.parent.parent.parent / "MAC_CasePresentation" / "TD_Run_Ave.GCD",
-            Path.cwd() / "MAC_CasePresentation" / "TD_Ave.GCD",
-            Path(__file__).resolve().parent.parent.parent / "MAC_CasePresentation" / "TD_Ave.GCD",
-            Path.cwd() / "MAC_CasePresentation" / "TD_Run_Ave.GCD",
-            Path(__file__).resolve().parent.parent.parent / "MAC_CasePresentation" / "TD_Run_Ave.GCD",
-        ]
-        for norm_file in candidates:
-            if norm_file.is_file():
-                try:
-                    self._norm_data = self._gcd_svc.read_gcd(str(norm_file))
-                    logger.info("Loaded normative data: %s", norm_file)
-                    break
-                except Exception as e:
-                    logger.warning("Could not load norm GCD %s: %s", norm_file, e)
+    def _load_default_norm(self, activity: str = "") -> None:
+        """Load the normative GCD matching the session activity (walking unless it is a run).
+
+        The running norm is never substituted for a missing walking norm: its
+        toe-off (~37 %) and joint ranges do not describe walking.
+        """
+        ref = resolve_norm_reference(activity, self._settings_svc.load_app_settings())
+        if self._norm_ref is not None and ref.path == self._norm_ref.path and (self._norm_data or not ref.path):
+            self._norm_ref = ref
+            return
+        self._norm_ref = ref
+        self._norm_data = None
+        if ref.path:
+            try:
+                self._norm_data = self._gcd_svc.read_gcd(str(ref.path))
+                logger.info("Loaded %s normative data: %s", ref.kind, ref.path)
+            except Exception as e:
+                logger.warning("Could not load norm GCD %s: %s", ref.path, e)
+
+    def _update_data_notice(self) -> None:
+        notes = []
+        if self._trial_data and self._show_norm_band and self._norm_ref is not None and self._norm_ref.notice:
+            notes.append(self._norm_ref.notice)
+        if self._foreign_trials:
+            notes.append(describe_foreign_trials(self._foreign_trials))
+        self._data_notice.setText("⚠ " + "\n⚠ ".join(notes) if notes else "")
+        self._data_notice.setVisible(bool(notes))
 
     def _find_gcd_file(self, session_dir: Path, filename_or_stem: str) -> Optional[Path]:
         """Find a GCD file in session_dir by stem or filename (case-insensitive)."""
@@ -959,6 +1009,9 @@ class CasePresentationPage(QWidget):
         self._session_date = self._study_type = self._activity_type = self._orthosis = self._assist = ""
         self._meta_badge.clear()
         self._meta_badge.hide()
+        self._foreign_trials = {}
+        self._data_notice.clear()
+        self._data_notice.hide()
         self._active_trial_filter.clear()
         for button in self._pill_buttons.values():
             button.blockSignals(True)
@@ -1081,6 +1134,14 @@ class CasePresentationPage(QWidget):
             self.presentation_unavailable.emit(NO_PROCESSED_TRIALS)
             return False
         self._pdf_btn.setEnabled(True)
+        self._load_default_norm(self._activity_type)
+        self._foreign_trials = foreign_calibration_trials(self._trial_data, session_dir)
+        self._update_data_notice()
+        self.presentation_loaded.emit(
+            str(session_dir),
+            sum(1 for k in self._trial_data if k.startswith("L")),
+            sum(1 for k in self._trial_data if k.startswith("R")),
+        )
 
         # Find which trial key corresponds to MR Left and MR Right
         self._mr_left_key = None
@@ -1187,6 +1248,9 @@ class CasePresentationPage(QWidget):
             self.presentation_unavailable.emit(NO_PROCESSED_TRIALS)
             return
         self._pdf_btn.setEnabled(True)
+        self._load_default_norm(self._activity_type)
+        self._foreign_trials = foreign_calibration_trials(self._trial_data, session_dir)
+        self._update_data_notice()
         self._active_trial_filter = set(self._trial_data)
         if hasattr(self, "_smooth_scroll") and self._smooth_scroll:
             self._smooth_scroll.reset(0)
@@ -1245,14 +1309,27 @@ class CasePresentationPage(QWidget):
 
         filtered_trials = {k: self._trial_data[k] for k in selected_keys}
 
+        stale = {k: v for k, v in self._foreign_trials.items() if k in selected_keys}
+        if stale:
+            answer = QMessageBox.warning(
+                self,
+                "Trials Processed With Another Calibration",
+                describe_foreign_trials(stale) + "\n\nExport the report anyway?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if answer != QMessageBox.Yes:
+                return
+
         default_name = "Gait_Analysis_Report.pdf"
         if self._session_path:
             p = Path(self._session_path)
             mrn = p.parent.name if p.is_dir() else p.parent.parent.name
             dt = p.name if p.is_dir() else p.parent.name
-            trial_summary = "_".join(sorted(selected_keys, key=lambda x: (x[0], int(x[1:]))))
-            default_name = f"Gait_Analysis_Report_{mrn}_{dt}_{trial_summary}.pdf"
-        default_dir = p if p.is_dir() else p.parent
+            default_name = f"Gait_Report_{mrn}_{dt}_{_trial_summary(selected_keys)}.pdf"
+            default_dir = p if p.is_dir() else p.parent
+        else:
+            default_dir = Path.cwd()
         from app.services.session_organizer import get_reports_dir
         reports_dir = get_reports_dir(default_dir, create=True)
         default_path = str(reports_dir / default_name)
@@ -1275,6 +1352,7 @@ class CasePresentationPage(QWidget):
                 norm_data=self._norm_data,
                 selected_trials=selected_keys,
             )
+            self.report_exported.emit(str(pdf_path))
         except Exception as e:
             QApplication.restoreOverrideCursor()
             logger.error("Failed to generate PDF report: %s", e, exc_info=True)
@@ -1461,6 +1539,7 @@ class CasePresentationPage(QWidget):
 
     def _on_norm_toggled(self, checked: bool) -> None:
         self._show_norm_band = checked
+        self._update_data_notice()
         self._schedule_plot_refresh()
 
     def _on_category_changed(self, cat: str) -> None:
@@ -1623,6 +1702,7 @@ class CasePresentationPage(QWidget):
                     return
 
         self._title_label.setText("CASE PRESENTATION")
+        self.view_changed.emit(cat_title, side_title)
         if hasattr(self, "_category_badge"):
             self._category_badge.setText(cat_title)
         if hasattr(self, "_side_badge"):
@@ -1865,9 +1945,7 @@ class CasePresentationPage(QWidget):
                         norm_y_high = norm_arr + norm_sd
                         norm_y_low = norm_arr - norm_sd
 
-                        to_val = GCDService.get_toe_off(self._norm_data, "Left")
-                        if to_val and 0 < to_val < 100:
-                            norm_to = to_val
+                        norm_to = norm_toe_off(self._norm_data)
 
 
             title = settings.titles[plot_idx] if plot_idx < len(settings.titles) else ""
