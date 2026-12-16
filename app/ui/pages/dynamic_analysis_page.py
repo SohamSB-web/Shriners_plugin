@@ -44,6 +44,7 @@ from app.services.event_service import (
     sync_qtm_events_to_session,
     trial_names_match,
 )
+from app.services.force_plate_detection import detect_plate_sides
 from app.services.qtm_metadata_service import get_session_dynamic_trials
 from app.services.pdf_report_service import CasePresentationPdfService
 from app.ui.dialogs.pdf_export import choose_report_path
@@ -101,6 +102,7 @@ class DynamicAnalysisPage(QScrollArea):
         self._trial_rows: Dict[str, TrialRowWidget] = {}
         self._trial_metadata: Dict[str, dict] = {}
         self._force_plate_configs: Dict[str, dict] = {}
+        self._fp_mismatches: Dict[str, str] = {}
         self._processing_queue: List[Tuple[str, str]] = []  # List of (task_type, filename)
         self._current_task_type: str = "dynamic"
         self._current_processing_file: str = ""
@@ -543,6 +545,7 @@ class DynamicAnalysisPage(QScrollArea):
         self._trial_rows.clear()
         self._trial_metadata.clear()
         self._force_plate_configs.clear()
+        self._fp_mismatches.clear()
         self._processing_queue.clear()
         self._current_processing_file = self._session_path = ""
         self.session_changed.emit("")
@@ -630,8 +633,12 @@ class DynamicAnalysisPage(QScrollArea):
                         stem  = t["stem"]
                         gcd   = find_gcd_file(self._sdir, stem)
                         ev    = load_trial_events(self._sdir, fname)
+                        try:  # which foot struck each plate, from the exported C3D
+                            fp_auto = detect_plate_sides(Path(self._sdir) / f"{stem}.c3d")
+                        except Exception:
+                            fp_auto = None
                         enriched.append({**t, "_gcd_exists": gcd is not None and gcd.is_file(),
-                                         "_ev_info": ev})
+                                         "_ev_info": ev, "_fp_auto": fp_auto})
                     gcd_files = find_all_gcd_files(self._sdir)
                     payload = {"generation": self._gen, "trials": enriched,
                                "has_gcds": bool(gcd_files), "error": None}
@@ -692,13 +699,26 @@ class DynamicAnalysisPage(QScrollArea):
             self._trial_metadata[fname] = t
 
             c_lower = strike.lower()
+            fp_auto = t.get("_fp_auto")
             if "right" in c_lower:
                 self._force_plate_configs[fname] = {"left_plate": "0", "right_plate": "FP0"}
             elif "left" in c_lower:
                 self._force_plate_configs[fname] = {"left_plate": "FP0", "right_plate": "0"}
             elif "bad" in c_lower or "no" in c_lower:
                 self._force_plate_configs[fname] = {"left_plate": "0", "right_plate": "0"}
+            elif fp_auto is not None and fp_auto.found:
+                # No force-plate note on the trial: use the side detected from the C3D.
+                self._force_plate_configs[fname] = fp_auto.as_config()
+                logger.info("Force plates auto-detected for %s: %s", fname, fp_auto.summary())
+            cfg = self._force_plate_configs.get(fname)
+            if cfg and not cfg.get("auto_detected") and fp_auto is not None and fp_auto.found and (
+                    (cfg["left_plate"], cfg["right_plate"]) != (fp_auto.left_plate, fp_auto.right_plate)):
+                # The trial note and the recorded forces disagree: keep the note, but flag it.
+                self._fp_mismatches[fname] = fp_auto.summary()
+                logger.warning("Force plate note for %s (%r) differs from the detected contact (%s)",
+                               fname, strike, fp_auto.summary())
 
+        self._update_fp_badge()
         self._update_events_summary_badge()
         self.trials_loaded.emit(len(self._trial_rows))
         self.results_changed.emit()
@@ -1212,6 +1232,27 @@ class DynamicAnalysisPage(QScrollArea):
         l_p = cfg.get("left_plate", "0")
         r_p = cfg.get("right_plate", "0")
         self._fp_badge.setText(f"Force Plate: Left={l_p}, Right={r_p}")
+
+    def _update_fp_badge(self) -> None:
+        """Summarise force-plate assignments: how many trials have a plate, how many were detected."""
+        total = len(self._trial_rows)
+        if not total:
+            self._fp_badge.setText("Force Plate: —")
+            self._fp_badge.setToolTip("")
+            return
+        assigned = sum(1 for f in self._trial_rows
+                       if any(v not in ("0", "", None) for k, v in self._force_plate_configs.get(f, {}).items()
+                              if k in ("left_plate", "right_plate")))
+        auto = sum(1 for f in self._trial_rows if self._force_plate_configs.get(f, {}).get("auto_detected"))
+        text = f"Force Plate: {assigned}/{total} trials"
+        if auto:
+            text += f" ({auto} auto)"
+        if self._fp_mismatches:
+            text += f" · check {len(self._fp_mismatches)}"
+        self._fp_badge.setText(text)
+        self._fp_badge.setToolTip("\n".join(
+            [f"{f}: note says otherwise, forces show {d}" for f, d in self._fp_mismatches.items()]
+            or ["Plates come from the trial notes in QTM, or are detected from where the force lands."]))
 
     def _process_next_in_queue(self) -> None:
         if not self._processing_queue:

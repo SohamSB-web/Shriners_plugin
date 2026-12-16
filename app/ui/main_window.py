@@ -344,7 +344,7 @@ class MainWindow(QMainWindow):
         self._setup_window()
         self._create_ui()
         self._connect_signals()
-        self._navigate_to("static_analysis")
+        self._navigate_to("dashboard")
 
         # Apply theme
         self._apply_theme(self._settings.dark_mode)
@@ -517,10 +517,12 @@ class MainWindow(QMainWindow):
                        and getattr(self, "_presentation_requested_directory", "") else NO_PRESENTATION_SELECTION)
             self._redirect_from_presentation(message)
             return
+        if page_key == "dynamic_analysis":
+            self._load_dynamic_from_static()
         page = self._page_map.get(page_key)
         if page:
             if page_key == "dashboard":
-                self._dashboard.update_patient(self._patients.get_mrn() if self._patients.has_selected_patient() else "")
+                self._dashboard.update_patient(self._current_patient_name())
                 self._dashboard.refresh_outputs()
             self._pages.setCurrentWidget(page)
             self._sidebar.set_active(page_key)
@@ -546,9 +548,40 @@ class MainWindow(QMainWindow):
 
     # ── Workflow Transitions ────────────────────────────────────────
 
+    def _current_patient_name(self) -> str:
+        if self._patients.has_selected_patient():
+            return self._patient_label(self._patients.get_mrn())
+        return getattr(self, "_calibration_patient", "")
+
+    def _patient_label(self, mrn: str) -> str:
+        """A patient folder without a name (e.g. "_") is shown by its subject name instead."""
+        if mrn and not any(ch.isalnum() for ch in mrn):
+            return getattr(self, "_calibration_patient", "") or mrn
+        return mrn
+
+    @staticmethod
+    def _patient_from_static_session(patient_dir: Path, subject: str = "") -> str:
+        """Patient label for a static session: its patient folder, or the subject when the folder has no name."""
+        name = patient_dir.name
+        return name if any(ch.isalnum() for ch in name) else (subject or name)
+
+    def _load_dynamic_from_static(self) -> None:
+        """Open the static page's session in Dynamic Analysis, as "Continue to Dynamic Analysis" does."""
+        static_xml = self._static_page._session_path
+        if not static_xml or self._dynamic_page._session_path:
+            return
+        if os.path.normcase(str(Path(static_xml).resolve())) == getattr(self, "_calibrated_session", None):
+            self._workflow_bar.mark_completed("static_analysis")
+        self._dynamic_page.load_session(static_xml)
+
     @Slot(str)
     def _on_calibration_completed(self, session_xml: str) -> None:
-        if not session_xml or self._dynamic_page._session_path:
+        if not session_xml:
+            return
+        self._calibrated_session = os.path.normcase(str(Path(session_xml).resolve()))
+        self._patients.load_session(session_xml)
+        self._patients.set_static_trial(self._static_page._filename)
+        if self._dynamic_page._session_path:
             return
         directory = Path(session_xml).parent
         self._dashboard.update_session(str(directory), static_complete=True)
@@ -588,8 +621,8 @@ class MainWindow(QMainWindow):
             self._presentation_patient = mrn
             if self._pages.currentWidget() is self._presentation_page:
                 self._redirect_from_presentation(NO_PRESENTATION_SELECTION)
-        self._header.set_patient(mrn)
-        self._dashboard.update_patient(mrn)
+        self._header.set_patient(self._patient_label(mrn))
+        self._dashboard.update_patient(self._patient_label(mrn))
         self._status_label.setText(f"Patient: {mrn}" if mrn else "No patient selected")
         if not mrn:
             # Deselecting a patient must not cancel a running analysis.
@@ -648,6 +681,18 @@ class MainWindow(QMainWindow):
             if not session_dir.is_relative_to(Path(self._patients._current_patient_dir).resolve()):
                 self._patients._clear_patient()
         self._on_analysis_context_selected(str(patient_dir), str(session_dir), xml_path)
+        subject = ""
+        if xml_path:
+            try:
+                _, fields = self._static_page._read_session_xml(xml_path)
+                name, pid = fields.get("Name", "").strip(), fields.get("ID", "").strip()
+                subject = f"{name} (ID {pid})" if name and pid else name or pid
+            except Exception:
+                logger.debug("Could not read subject from %s", xml_path, exc_info=True)
+        self._calibration_patient = self._patient_from_static_session(patient_dir, subject)
+        if not self._patients.has_selected_patient():
+            self._header.set_patient(self._calibration_patient)
+            self._dashboard.update_patient(self._calibration_patient)
 
     @Slot()
     def _on_proceed_from_patients(self) -> None:

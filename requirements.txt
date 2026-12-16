@@ -28,3 +28,6 @@ PySide6>=6.7
 
 # Qualisys Python SDK for real-time protocol communication
 qtm-rt>=3.0
+
+# Tests only (PDF export tests read the generated reports)
+pypdf>=4.0
