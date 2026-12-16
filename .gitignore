@@ -24,6 +24,9 @@ credentials/
 # Exclude the PAF Data folder
 /Shriners_Gait_Model_PAF_v1.0/Shriners_Gait_Model_PAF_v1.0/Data/
 /Data/
+# Local backups of patient sessions and raw session archives
+/Shriners_Gait_Model_PAF_v1.0/Shriners_Gait_Model_PAF_v1.0/_backup/
+/OCT22.zip
 
 # Normative reference GCD exceptions (must be tracked in version control)
 !/MAC_CasePresentation/TD_Run_Ave.GCD
