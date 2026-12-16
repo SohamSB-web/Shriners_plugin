@@ -1032,6 +1032,18 @@ class PatientsPage(QScrollArea):
     def get_mrn(self) -> str:
         return self.mrn_input.text().strip()
 
+    def set_static_trial(self, filename: str) -> None:
+        """Select the static trial that was just calibrated in Session 1 (matched by name, then stem)."""
+        if not filename or not self.session_rows:
+            return
+        combo = self.session_rows[0].static_combo
+        items = [combo.itemText(i) for i in range(combo.count())]
+        stem = Path(filename).stem.casefold()
+        match = next((i for i in items if i.casefold() == filename.casefold()), None) or next(
+            (i for i in items if Path(i).stem.casefold() == stem), None)
+        if match:
+            combo.setCurrentText(match)
+
     def has_selected_patient(self) -> bool:
         return bool(self.get_mrn() and self.get_mrn() == getattr(self, "_selected_mrn", ""))
 
