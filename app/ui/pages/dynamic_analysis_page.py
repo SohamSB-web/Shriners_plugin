@@ -107,6 +107,7 @@ class DynamicAnalysisPage(QScrollArea):
         self._current_task_type: str = "dynamic"
         self._current_processing_file: str = ""
         self._analysis_generation = 0
+        self._loading_trials = False
         self._processing_slots = []
         self._last_completion_message: str = ""
         self._processed_success_count: int = 0
@@ -340,6 +341,21 @@ class DynamicAnalysisPage(QScrollArea):
 
         self._main_layout.addLayout(trials_section_header)
 
+        self._trial_load_panel = QFrame()
+        self._trial_load_panel.setObjectName("card")
+        load_layout = QVBoxLayout(self._trial_load_panel)
+        self._trial_load_label = QLabel("Loading dynamic files…")
+        self._trial_load_label.setFont(QFont(FONT_FAMILY, FONT_SIZE_BODY))
+        load_layout.addWidget(self._trial_load_label)
+        self._trial_load_bar = QProgressBar()
+        self._trial_load_bar.setRange(0, 0)
+        self._trial_load_bar.setFixedHeight(8)
+        self._trial_load_bar.setTextVisible(False)
+        self._trial_load_bar.setAccessibleName("Dynamic files loading progress")
+        load_layout.addWidget(self._trial_load_bar)
+        self._trial_load_panel.hide()
+        self._main_layout.addWidget(self._trial_load_panel)
+
         # Trial rows container
         self._trials_container = QVBoxLayout()
         self._trials_container.setSpacing(SPACE_SM)
@@ -531,6 +547,8 @@ class DynamicAnalysisPage(QScrollArea):
         QTimer.singleShot(delay, lambda: callback() if generation == self._analysis_generation else None)
 
     def clear_session(self):
+        self._loading_trials = False
+        self._trial_load_panel.hide()
         self._analysis_generation += 1
         self._service.invalidate()
         self._bind_processing_context()
@@ -607,6 +625,14 @@ class DynamicAnalysisPage(QScrollArea):
         # Show a lightweight placeholder while the background worker loads data
         self._mrn_label.setText(f"{self._patient_mrn}  —  Loading trials…")
         self._events_badge.setText("Events: loading…")
+        self._loading_trials = True
+        self._trial_load_label.setText("Loading dynamic files…")
+        self._trial_load_bar.setRange(0, 0)
+        self._trial_load_panel.show()
+        self._trial_load_bar.show()
+        for button in (self._process_btn, self._auto_label_action_btn, self._auto_event_btn,
+                       self._sync_qtm_btn, self._adj_fp_btn):
+            button.setEnabled(False)
 
         # ── Background worker: all disk I/O happens off the main thread ──────
         from PySide6.QtCore import QRunnable, QThreadPool, QObject, Signal
@@ -616,6 +642,7 @@ class DynamicAnalysisPage(QScrollArea):
 
         class _Signals(QObject):
             done = Signal(object)  # payload dict
+            progress = Signal(object)
 
         class _Loader(QRunnable):
             def __init__(self, sdir, gen):
@@ -628,6 +655,7 @@ class DynamicAnalysisPage(QScrollArea):
                 try:
                     trials_info = get_session_dynamic_trials(self._sdir)
                     enriched = []
+                    self.signals.progress.emit((self._gen, 0, len(trials_info)))
                     for t in trials_info:
                         fname = t["filename"]
                         stem  = t["stem"]
@@ -639,6 +667,7 @@ class DynamicAnalysisPage(QScrollArea):
                             fp_auto = None
                         enriched.append({**t, "_gcd_exists": gcd is not None and gcd.is_file(),
                                          "_ev_info": ev, "_fp_auto": fp_auto})
+                        self.signals.progress.emit((self._gen, len(enriched), len(trials_info)))
                     gcd_files = find_all_gcd_files(self._sdir)
                     payload = {"generation": self._gen, "trials": enriched,
                                "has_gcds": bool(gcd_files), "error": None}
@@ -652,7 +681,17 @@ class DynamicAnalysisPage(QScrollArea):
 
         loader = _Loader(session_dir, generation)
         loader.signals.done.connect(self._on_session_loaded)
+        loader.signals.progress.connect(self._on_session_load_progress)
         QThreadPool.globalInstance().start(loader)
+
+    def _on_session_load_progress(self, payload) -> None:
+        generation, checked, total = payload
+        if generation != self._analysis_generation or not self._loading_trials:
+            return
+        if total:
+            self._trial_load_bar.setRange(0, total)
+            self._trial_load_bar.setValue(checked)
+            self._trial_load_label.setText(f"Loading dynamic files… {checked} of {total} checked")
 
     def _on_session_loaded(self, payload: dict) -> None:
         """Called on the main thread when the background session loader finishes."""
@@ -660,11 +699,19 @@ class DynamicAnalysisPage(QScrollArea):
             return  # stale load — user already navigated away
 
         self._mrn_label.setText(self._patient_mrn)  # restore clean label
+        self._loading_trials = False
+        self._trial_load_panel.hide()
+        for button in (self._process_btn, self._auto_label_action_btn, self._auto_event_btn,
+                       self._sync_qtm_btn, self._adj_fp_btn):
+            button.setEnabled(not payload["error"])
 
         if payload["error"]:
             logger.error("Session load failed: %s", payload["error"])
             self.trials_loaded.emit(-1)
             self._events_badge.setText("Events: —")
+            self._trial_load_label.setText("Unable to load dynamic files. Please reload the session.")
+            self._trial_load_bar.hide()
+            self._trial_load_panel.show()
             return
 
         session_dir = self._get_session_dir()
@@ -727,6 +774,11 @@ class DynamicAnalysisPage(QScrollArea):
         if payload["has_gcds"]:
             self._view_pres_btn.setVisible(True)
             self._export_pdf_btn.setVisible(True)
+
+        if not payload["trials"]:
+            self._trial_load_label.setText("No dynamic files found in this session.")
+            self._trial_load_bar.hide()
+            self._trial_load_panel.show()
 
         # Start live background QTM sync timer and trigger initial check
         if hasattr(self, "_qtm_sync_timer"):
@@ -1009,6 +1061,8 @@ class DynamicAnalysisPage(QScrollArea):
         Background poll: check if events on the QTM timeline have been modified
         for the currently active trial in QTM, and auto-update the GUI row if so.
         """
+        if self._loading_trials:
+            return
         if getattr(self, "_is_syncing_events", False):
             return
         if not self._session_path or not self._trial_rows:
@@ -1154,6 +1208,8 @@ class DynamicAnalysisPage(QScrollArea):
         return True, ""
 
     def _on_process_clicked(self) -> None:
+        if self._loading_trials:
+            return
         selected_files = [
             fname for fname, row in self._trial_rows.items()
             if row.is_selected
