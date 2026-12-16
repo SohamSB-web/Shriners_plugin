@@ -17,7 +17,7 @@ Directory layout per session:
             SittingFootStatic_<condition>_<subject>.py
             TempPelfix*.py
         Reports/                       (Clinical case presentations & exported PDFs)
-            Gait_Analysis_Report_*.pdf
+            <patient>_<session>_<count>L_<count>R_<hash>.pdf
         Logs/                          (General processing logs)
             processing_*.log
 """
@@ -30,6 +30,8 @@ import re
 import shutil
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+from app.utils.pdf_paths import pdf_output_path
 
 logger = logging.getLogger(__name__)
 
@@ -298,13 +300,12 @@ def organize_session_directory(session_dir: str | Path) -> Dict[str, List[str]]:
         # 4. Report PDFs -> Reports/
         elif name_lower.endswith(".pdf") and (
             "report" in name_lower or "presentation" in name_lower or "gait" in name_lower
+            or re.search(r"_\d+l_\d+r_[0-9a-f]{6}(?:_\d+)?\.pdf$", name_lower)
         ):
-            target = reports_dir / name
             try:
-                if target.exists() and target != entry:
-                    target.unlink()
+                target = pdf_output_path(reports_dir / name)
                 shutil.move(str(entry), str(target))
-                moved["reports"].append(name)
+                moved["reports"].append(target.name)
                 logger.info("Organized report PDF: %s -> %s", name, target)
             except Exception as e:
                 logger.warning("Could not move %s to %s: %s", name, target, e)

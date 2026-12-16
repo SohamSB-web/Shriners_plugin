@@ -249,6 +249,7 @@ def run_static_calibration(session_path, filename, testing_condition='BF', *, pr
             from static_calibration_parameters import display_measurement_meters
             state['display_measurement_meters'] = display_measurement_meters
             stage(6, 'PDF rendering', save_calibration_report, state)
+            progress('[report] ' + state['destination'])
         os.replace(staging, destination)
     for warning in dict.fromkeys(warnings):
         progress('[warning] ' + warning)
