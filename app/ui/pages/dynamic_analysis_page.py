@@ -83,6 +83,9 @@ class DynamicAnalysisPage(QScrollArea):
 
     proceed_to_patients = Signal(str)      # session_path -> navigates to Patients & Sessions
     proceed_to_presentation = Signal(str)  # session_path (backward-compat)
+    trials_summary = Signal(str, int, int)  # session dir, dynamic trials, trials with a GCD
+    processing_state = Signal(str, str)     # "running" | "complete" | "warning" | "error" | "idle", detail
+    report_exported = Signal(str)           # pdf path
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
@@ -692,6 +695,7 @@ class DynamicAnalysisPage(QScrollArea):
 
         self._update_events_summary_badge()
         logger.info("Loaded %d dynamic trials for session: %s", len(self._trial_rows), session_dir)
+        self._emit_trials_summary()
 
         if payload["has_gcds"]:
             self._view_pres_btn.setVisible(True)
@@ -1202,9 +1206,15 @@ class DynamicAnalysisPage(QScrollArea):
         r_p = cfg.get("right_plate", "0")
         self._fp_badge.setText(f"Force Plate: Left={l_p}, Right={r_p}")
 
+    def _emit_trials_summary(self) -> None:
+        processed = sum(1 for row in self._trial_rows.values() if getattr(row, "_status", "") == "COMPLETE")
+        self.trials_summary.emit(str(self._get_session_dir()) if self._session_path else "",
+                                 len(self._trial_rows), processed)
+
     def _process_next_in_queue(self) -> None:
         if not self._processing_queue:
             # All done!
+            self._emit_trials_summary()
             self._proc_panel.setVisible(False)
             self._process_btn.setEnabled(True)
             self._auto_label_action_btn.setEnabled(True)
@@ -1231,6 +1241,11 @@ class DynamicAnalysisPage(QScrollArea):
                 )
                 self._completion_label.setStyleSheet("")
 
+            text = self._completion_label.text().replace("&&", "&")
+            state = ("error" if self._processed_error_count and not self._processed_success_count
+                     else "warning" if self._processed_error_count else "complete")
+            self.processing_state.emit(state, text)
+
             # If any GCD exists, show view_pres_btn and export_pdf_btn
             session_dir = Path(os.path.dirname(self._session_path)) if self._session_path else Path(".")
             from app.services.session_organizer import find_all_gcd_files, find_gcd_file
@@ -1242,6 +1257,12 @@ class DynamicAnalysisPage(QScrollArea):
             return
 
         self._current_task_type, self._current_processing_file = self._processing_queue.pop(0)
+        task = "Auto-labeling events" if self._current_task_type == "auto_event" else "Processing"
+        remaining = len(self._processing_queue)
+        self.processing_state.emit(
+            "running",
+            f"{task}: {self._current_processing_file}" + (f" ({remaining} queued)" if remaining else ""),
+        )
         row = self._trial_rows.get(self._current_processing_file)
 
         if self._current_task_type == "auto_event":
@@ -1347,6 +1368,8 @@ class DynamicAnalysisPage(QScrollArea):
         self._process_btn.setEnabled(True)
         self._auto_label_action_btn.setEnabled(True)
         self._auto_event_btn.setEnabled(True)
+        self.processing_state.emit("idle", "Processing cancelled")
+        self._emit_trials_summary()
 
     def _on_view_presentation(self) -> None:
         self.proceed_to_patients.emit(self._session_path)
@@ -1366,7 +1389,7 @@ class DynamicAnalysisPage(QScrollArea):
 
         mrn = session_dir.parent.name
         dt = session_dir.name
-        default_name = f"Gait_Analysis_Report_{mrn}_{dt}.pdf"
+        default_name = f"Gait_Report_{mrn}_{dt}.pdf"
         reports_dir = get_reports_dir(session_dir, create=True)
         default_path = str(reports_dir / default_name)
 
@@ -1385,6 +1408,7 @@ class DynamicAnalysisPage(QScrollArea):
                 session_path=session_dir,
                 output_pdf_path=save_path,
             )
+            self.report_exported.emit(str(pdf_path))
         except Exception as e:
             QApplication.restoreOverrideCursor()
             logger.error("Failed to generate PDF report from dynamic page: %s", e, exc_info=True)
