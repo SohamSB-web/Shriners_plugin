@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from pathlib import Path
 from typing import Dict, List, Optional, Set
 
@@ -45,6 +46,7 @@ from app.services.clinical_reference import (
 )
 from app.services.gcd_service import GCDService
 from app.services.pdf_report_service import CasePresentationPdfService
+from app.ui.dialogs.pdf_export import choose_report_path
 from app.services.settings_service import SettingsService
 from app.ui.charts.clinical_plots import MultiPlotGrid
 from app.ui.charts.plot_layout import availability_message, build_grid_plan, limbs_for_side
@@ -304,25 +306,6 @@ class PresentationSidebar(QFrame):
         self._on_side_clicked("LR")
 
 
-def _trial_summary(keys) -> str:
-    """Compact trial list for file names: {L1,L2,L3,R7,R8} -> 'L1-3_R7-8'."""
-    parts = []
-    for side in ("L", "R"):
-        nums = sorted(int(k[1:]) for k in keys if k[:1] == side and k[1:].isdigit())
-        if not nums:
-            continue
-        runs, start, prev = [], nums[0], nums[0]
-        for n in nums[1:] + [None]:
-            if n is not None and n == prev + 1:
-                prev = n
-                continue
-            runs.append(f"{start}-{prev}" if prev > start else f"{start}")
-            if n is not None:
-                start = prev = n
-        parts.append(side + "+".join(runs))
-    return "_".join(parts)
-
-
 class CasePresentationPage(QWidget):
     """
     Unified MAC Case Presentation Workspace.
@@ -330,9 +313,8 @@ class CasePresentationPage(QWidget):
     """
 
     presentation_unavailable = Signal(str)
-    presentation_loaded = Signal(str, int, int)  # session dir, left trials, right trials
-    view_changed = Signal(str, str)  # category title, side title
-    report_exported = Signal(str)  # pdf path
+    session_displayed = Signal(str)
+    report_exported = Signal(str, str)
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
@@ -1137,11 +1119,6 @@ class CasePresentationPage(QWidget):
         self._load_default_norm(self._activity_type)
         self._foreign_trials = foreign_calibration_trials(self._trial_data, session_dir)
         self._update_data_notice()
-        self.presentation_loaded.emit(
-            str(session_dir),
-            sum(1 for k in self._trial_data if k.startswith("L")),
-            sum(1 for k in self._trial_data if k.startswith("R")),
-        )
 
         # Find which trial key corresponds to MR Left and MR Right
         self._mr_left_key = None
@@ -1201,6 +1178,7 @@ class CasePresentationPage(QWidget):
         if hasattr(self, "_smooth_scroll") and self._smooth_scroll:
             self._smooth_scroll.reset(0)
         self._update_pill_visibility()
+        self.session_displayed.emit(self._session_path)
         self._queue_session_render()
         return True
 
@@ -1230,14 +1208,12 @@ class CasePresentationPage(QWidget):
                 if gcd is None:
                     continue
                 stem = gcd_path.stem.lower()
-                matched = False
-                for t_num in range(1, 11):
-                    if f"dynamic {t_num}" in stem or f"d{t_num}" in stem:
-                        self._trial_data[f"L{t_num}"] = gcd
-                        self._trial_data[f"R{t_num}"] = gcd
-                        matched = True
-                        break
-                if not matched:
+                match = re.search(r"(?:dynamic|d)[ _-]*(\d+)", stem)
+                if match:
+                    t_num = int(match[1])
+                    self._trial_data[f"L{t_num}"] = gcd
+                    self._trial_data[f"R{t_num}"] = gcd
+                else:
                     key = f"L{i + 1}" if i < 10 else f"R{i - 9}"
                     self._trial_data[key] = gcd
             except Exception as e:
@@ -1321,25 +1297,9 @@ class CasePresentationPage(QWidget):
             if answer != QMessageBox.Yes:
                 return
 
-        default_name = "Gait_Analysis_Report.pdf"
-        if self._session_path:
-            p = Path(self._session_path)
-            mrn = p.parent.name if p.is_dir() else p.parent.parent.name
-            dt = p.name if p.is_dir() else p.parent.name
-            default_name = f"Gait_Report_{mrn}_{dt}_{_trial_summary(selected_keys)}.pdf"
-            default_dir = p if p.is_dir() else p.parent
-        else:
-            default_dir = Path.cwd()
-        from app.services.session_organizer import get_reports_dir
-        reports_dir = get_reports_dir(default_dir, create=True)
-        default_path = str(reports_dir / default_name)
-
-        save_path, _ = QFileDialog.getSaveFileName(
-            self,
-            "Save Clinical Case Presentation PDF",
-            default_path,
-            "PDF Files (*.pdf);;All Files (*.*)",
-        )
+        p = Path(self._session_path or os.getcwd())
+        default_dir = p if p.is_dir() else p.parent
+        save_path = choose_report_path(self, default_dir, selected_keys)
         if not save_path:
             return
 
@@ -1352,7 +1312,6 @@ class CasePresentationPage(QWidget):
                 norm_data=self._norm_data,
                 selected_trials=selected_keys,
             )
-            self.report_exported.emit(str(pdf_path))
         except Exception as e:
             QApplication.restoreOverrideCursor()
             logger.error("Failed to generate PDF report: %s", e, exc_info=True)
@@ -1366,6 +1325,7 @@ class CasePresentationPage(QWidget):
             QApplication.restoreOverrideCursor()
 
         # Prompt user with interactive options
+        self.report_exported.emit(str(default_dir), str(pdf_path))
         msg_box = QMessageBox(self)
         msg_box.setWindowTitle("PDF Export Successful")
         msg_box.setIcon(QMessageBox.Information)
@@ -1702,7 +1662,6 @@ class CasePresentationPage(QWidget):
                     return
 
         self._title_label.setText("CASE PRESENTATION")
-        self.view_changed.emit(cat_title, side_title)
         if hasattr(self, "_category_badge"):
             self._category_badge.setText(cat_title)
         if hasattr(self, "_side_badge"):

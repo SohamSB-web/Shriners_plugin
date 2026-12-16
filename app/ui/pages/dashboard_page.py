@@ -1,53 +1,39 @@
 # -*- coding: utf-8 -*-
-"""Dashboard Page — live overview of the current app session.
-
-Everything shown here is held in memory for this run of the application only:
-it starts empty at launch and is discarded when the app closes, so each
-``python app.py`` starts a fresh session overview.
-"""
+"""Dashboard Page — overview cards for patient, session, processing, analysis."""
 
 from __future__ import annotations
 
-import os
 from datetime import datetime
-from typing import List, Tuple
+from pathlib import Path
+import re
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, Signal, Slot
 from PySide6.QtWidgets import (
     QGridLayout,
+    QHBoxLayout,
     QLabel,
     QScrollArea,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
 
+from app.services.qtm_metadata_service import list_dynamic_trial_files
+from app.services.session_organizer import find_all_gcd_files, get_reports_dir
 from app.ui.theme.design_tokens import (
     FONT_SIZE_H2,
+    FONT_SIZE_H3,
     SPACE_LG,
     SPACE_MD,
+    SPACE_SM,
     SPACE_XL,
 )
 from app.ui.widgets.components import MetricCard, SectionCard, StatusIndicator
 from app.ui.widgets.smooth_scroll import apply_smooth_scroll
 
-_MAX_ACTIVITY = 12
-
-# Processing / calibration states -> StatusIndicator colours
-_STATUS_DOT = {
-    "running": "processing",
-    "complete": "success",
-    "warning": "warning",
-    "error": "error",
-    "idle": "idle",
-}
-
-
-def _now() -> str:
-    return datetime.now().strftime("%H:%M:%S")
-
 
 class DashboardPage(QScrollArea):
-    """Main dashboard with live summary cards for the current app session."""
+    """Main dashboard with summary cards."""
 
     navigate_to = Signal(str)  # emits page name
 
@@ -56,16 +42,9 @@ class DashboardPage(QScrollArea):
         self.setWidgetResizable(True)
         self.setFrameShape(QScrollArea.NoFrame)
         self._smooth_scroll = apply_smooth_scroll(self)
-
-        self._started = datetime.now()
-        self._activity: List[Tuple[str, str]] = []
-        self._reports: List[str] = []
-        self._session_dir = ""
-        self._dynamic_total = 0
-        self._dynamic_processed = 0
-        self._presented_left = 0
-        self._presented_right = 0
-        self._calibration = ("idle", "Not run this session")
+        self._output_dir = None
+        self._latest_pdf = None
+        self._exports = {}
 
         container = QWidget()
         self.setWidget(container)
@@ -73,192 +52,185 @@ class DashboardPage(QScrollArea):
         layout.setContentsMargins(SPACE_XL, SPACE_XL, SPACE_XL, SPACE_XL)
         layout.setSpacing(SPACE_LG)
 
+        # Page header
         header = QLabel("Dashboard")
         header.setObjectName("headerTitle")
         header.setStyleSheet(f"font-size: {FONT_SIZE_H2}px; font-weight: 700;")
         layout.addWidget(header)
 
-        self._subtitle = QLabel(
-            f"Current session started {self._started.strftime('%d %b %Y, %H:%M')} — "
-            "this overview resets when the application is closed."
-        )
-        self._subtitle.setObjectName("captionLabel")
-        layout.addWidget(self._subtitle)
+        subtitle = QLabel("Shriners Motion Analysis Center — Clinical Workstation")
+        subtitle.setObjectName("captionLabel")
+        layout.addWidget(subtitle)
 
-        # ── Row 1: Patient · Session · Trials ───────────────────────
+        # ── Top row: Patient + Session ──────────────────────────────
         row1 = QGridLayout()
         row1.setSpacing(SPACE_MD)
 
-        self.patient_card = self._card("Current Patient", "—", "No patient loaded", "patients.svg", "patients")
+        self.patient_card = MetricCard(
+            title="Current Patient", value="No patient selected", subtext="Patients & Sessions",
+            icon_name="patients.svg",
+        )
+        self.patient_card.clicked.connect(lambda: self.navigate_to.emit("patients"))
         row1.addWidget(self.patient_card, 0, 0)
-        self.session_card = self._card("Active Session", "—", "No session selected", "folder.svg", "patients")
+
+        self.session_card = MetricCard(
+            title="Active Session", value="—", subtext="No session selected",
+            icon_name="folder.svg",
+        )
+        self._session_page = "static_analysis"
+        self.session_card.clicked.connect(lambda: self.navigate_to.emit(self._session_page))
         row1.addWidget(self.session_card, 0, 1)
-        self.trials_card = self._card("Trials", "0", "No dynamic trials loaded", "dynamic_analysis.svg",
-                                      "dynamic_analysis")
+
+        self.trials_card = MetricCard(
+            title="Trials Loaded", value="0", subtext="Dynamic trials",
+            icon_name="dynamic_analysis.svg",
+        )
+        self.trials_card.clicked.connect(lambda: self.navigate_to.emit(self._session_page))
         row1.addWidget(self.trials_card, 0, 2)
+
         layout.addLayout(row1)
 
-        # ── Row 2: Processing · Analysis · Reports ──────────────────
+        # ── Second row: Processing + Analysis ───────────────────────
         row2 = QGridLayout()
         row2.setSpacing(SPACE_MD)
 
-        self.processing_card = self._card("Processing", "Idle", "No processing run this session", "settings.svg",
-                                          "dynamic_analysis")
+        self.processing_card = MetricCard(
+            title="Processing", value="Idle", subtext="No active processing",
+            icon_name="settings.svg",
+        )
+        self.processing_card.clicked.connect(lambda: self.navigate_to.emit("dynamic_analysis"))
         row2.addWidget(self.processing_card, 0, 0)
-        self.analysis_card = self._card("Analysis", "—", "No case presentation opened", "chart.svg",
-                                        "case_presentation")
+
+        self.analysis_card = MetricCard(
+            title="Analysis", value="—", subtext="No session selected",
+            icon_name="chart.svg",
+        )
+        self.analysis_card.clicked.connect(lambda: self.navigate_to.emit(
+            "dynamic_analysis" if self._session_page == "dynamic_analysis" else "patients"))
         row2.addWidget(self.analysis_card, 0, 1)
-        self.report_card = self._card("Reports", "0", "No reports generated this session", "file_text.svg",
-                                      "case_presentation")
+
+        self.report_card = MetricCard(
+            title="Reports", value="No reports yet", subtext="Session PDFs",
+            icon_name="file_text.svg",
+        )
+        self.report_card.clicked.connect(self._open_report)
+        self.report_card._value_label.setTextFormat(Qt.PlainText)
+        self.report_card._value_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.report_card._value_label.setWordWrap(True)
+        self.report_card._value_label.setStyleSheet("font-size: 14px;")
+        for column in range(3):
+            row2.setColumnStretch(column, 1)
         row2.addWidget(self.report_card, 0, 2)
+
         layout.addLayout(row2)
 
-        # ── Row 3: QTM · System status ──────────────────────────────
+        # ── Third row: QTM + System Status ──────────────────────────
         row3 = QGridLayout()
         row3.setSpacing(SPACE_MD)
 
-        self.qtm_card = self._card("QTM Connection", "Disconnected", "gRPC port 50051", "qtm_bridge.svg", "qtm")
+        self.qtm_card = MetricCard(
+            title="QTM Connection", value="Disconnected",
+            subtext="gRPC port 50051",
+            icon_name="qtm_bridge.svg",
+        )
+        self.qtm_card.clicked.connect(lambda: self.navigate_to.emit("qtm"))
         row3.addWidget(self.qtm_card, 0, 0)
 
+        # Quick status section
         status_card = SectionCard("System Status")
         self.qtm_status = StatusIndicator("disconnected", "QTM: Disconnected")
         status_card.add_widget(self.qtm_status)
-        self.calibration_status = StatusIndicator("idle", "Static calibration: Not run")
-        status_card.add_widget(self.calibration_status)
         self.processing_status = StatusIndicator("idle", "Processing: Idle")
         status_card.add_widget(self.processing_status)
         row3.addWidget(status_card, 0, 1, 1, 2)
+
         layout.addLayout(row3)
-
-        # ── Row 4: Session activity log ─────────────────────────────
-        activity_card = SectionCard("Session Activity")
-        self._activity_box = QVBoxLayout()
-        self._activity_box.setSpacing(4)
-        activity_card.add_layout(self._activity_box)
-        self._activity_empty = QLabel("Nothing yet — actions taken in this session will appear here.")
-        self._activity_empty.setObjectName("captionLabel")
-        self._activity_box.addWidget(self._activity_empty)
-        self._activity_labels: List[QLabel] = []
-        layout.addWidget(activity_card)
-
         layout.addStretch()
-
-    def _card(self, title: str, value: str, subtext: str, icon: str, target: str) -> MetricCard:
-        card = MetricCard(title=title, value=value, subtext=subtext, icon_name=icon)
-        card._subtext_label.setWordWrap(True)
-        card.clicked.connect(lambda t=target: self.navigate_to.emit(t))
-        return card
-
-    # ── Activity log ────────────────────────────────────────────────
-
-    def log_activity(self, text: str) -> None:
-        if not text:
-            return
-        if self._activity and self._activity[0][1] == text:
-            return  # identical consecutive event (e.g. a re-render)
-        self._activity.insert(0, (_now(), text))
-        del self._activity[_MAX_ACTIVITY:]
-        self._activity_empty.setVisible(False)
-        while len(self._activity_labels) < len(self._activity):
-            lbl = QLabel()
-            lbl.setObjectName("captionLabel")
-            lbl.setWordWrap(True)
-            lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
-            self._activity_box.addWidget(lbl)
-            self._activity_labels.append(lbl)
-        for lbl, (stamp, msg) in zip(self._activity_labels, self._activity):
-            lbl.setText(f"{stamp}   {msg}")
 
     # ── Public update methods ───────────────────────────────────────
 
     def update_patient(self, mrn: str) -> None:
-        self.patient_card.set_value(mrn if mrn else "—")
-        self.patient_card.set_subtext(f"Selected at {_now()}" if mrn else "No patient loaded")
-        if mrn:
-            self.log_activity(f"Patient selected: {mrn}")
+        self.patient_card.set_value(mrn or "No patient selected")
+        self.patient_card.set_subtext(f"MRN: {mrn}" if mrn else "Patients & Sessions")
 
-    def update_session(self, directory: str, date: str = "") -> None:
-        if not directory:
+    @Slot(str)
+    def update_session(self, directory: str, *, static_complete: bool = False) -> None:
+        self._session_page = "static_analysis" if static_complete or not directory else "dynamic_analysis"
+        stage = "Static calibration complete" if static_complete else "Dynamic Analysis"
+        self.session_card.set_value(Path(directory).name if directory else "—")
+        self.session_card.setToolTip(directory)
+        self.session_card.set_subtext(stage if directory else "No session selected")
+        self.trials_card.set_value("…" if directory else "0")
+        self.trials_card.set_subtext("Loading dynamic trials" if directory else "Dynamic trials")
+        self.set_output_directory(directory)
+
+    def set_output_directory(self, directory: str) -> None:
+        self._output_dir = Path(directory).resolve() if directory else None
+        self.refresh_outputs()
+
+    @Slot()
+    def refresh_outputs(self) -> None:
+        folder = self._output_dir
+        self._latest_pdf = None
+        self.report_card.setToolTip("")
+        self.report_card.set_value("No reports yet")
+        self.report_card.set_subtext("Session PDFs")
+        self.analysis_card.set_value("—")
+        self.analysis_card.set_subtext("No session selected")
+        if not folder:
             return
-        directory = os.path.dirname(directory) if directory.lower().endswith(".xml") else directory
-        if os.path.normcase(directory) == os.path.normcase(self._session_dir):
-            return
-        self._session_dir = directory
-        self._dynamic_total = self._dynamic_processed = 0
-        self._presented_left = self._presented_right = 0
-        self.session_card.set_value(os.path.basename(directory.rstrip("\\/")) or "—")
-        patient = os.path.basename(os.path.dirname(directory.rstrip("\\/")))
-        self.session_card.set_subtext(date or (f"Patient folder: {patient}" if patient else "Session loaded"))
-        self._refresh_trials()
-        self.log_activity(f"Session opened: {os.path.basename(directory.rstrip(chr(92) + '/'))}")
+        try:
+            trials = {p.stem.casefold() for p in list_dynamic_trial_files(folder)}
+            results = {p.stem.casefold() for p in find_all_gcd_files(folder) if p.stat().st_size}
+            if trials:
+                self.analysis_card.set_value(f"{len(trials & results)} of {len(trials)} processed")
+                self.analysis_card.set_subtext("Dynamic trials with GCD results")
+            else:
+                self.analysis_card.set_subtext("No dynamic trials")
+        except OSError:
+            self.analysis_card.set_subtext("Unable to read trial results")
 
-    def update_calibration(self, state: str, detail: str) -> None:
-        self._calibration = (state, detail)
-        label = {"running": "Running", "complete": "Complete", "error": "Failed"}.get(state, state.title())
-        self.calibration_status.set_status(_STATUS_DOT.get(state, "idle"), f"Static calibration: {label}")
-        if state == "running":
-            self.processing_card.set_value("Running")
-            self.processing_card.set_subtext(detail)
-        elif state in ("complete", "error"):
-            self.processing_card.set_value("Calibrated" if state == "complete" else "Error")
-            self.processing_card.set_subtext(detail)
-        self.log_activity(detail)
+        try:
+            reports = get_reports_dir(folder, create=False)
+            candidates = list(reports.glob("*.pdf"))
+            if folder in self._exports:
+                candidates.append(self._exports[folder])
+            files = []
+            for path in candidates:
+                if path.suffix.lower() == ".pdf" and path.is_file():
+                    info = path.stat()
+                    if info.st_size:
+                        files.append((info.st_mtime_ns, path == self._exports.get(folder), path))
+            if files:
+                modified_ns, _, self._latest_pdf = max(files)
+                modified = modified_ns / 1_000_000_000
+                # Qt won't wrap an underscore-separated name on its own. Add
+                # display-only break opportunities without changing the path.
+                name = re.sub(r"[^_]{16}|_", r"\g<0>" + "\u200b", self._latest_pdf.name)
+                self.report_card.set_value(name)
+                self.report_card.setToolTip(str(self._latest_pdf))
+                self.report_card.set_subtext(datetime.fromtimestamp(modified).strftime("Saved %d %b %Y, %H:%M"))
+        except OSError:
+            self.report_card.set_value("Reports unavailable")
 
-    def update_dynamic_trials(self, session_dir: str, total: int, processed: int) -> None:
-        if session_dir:
-            self.update_session(session_dir)
-        self._dynamic_total = total
-        self._dynamic_processed = processed
-        self._refresh_trials()
+    @Slot(str, str)
+    def report_exported(self, directory: str, filename: str) -> None:
+        folder = Path(directory).resolve()
+        self._exports[folder] = Path(filename).resolve()
+        if folder == self._output_dir:
+            self.refresh_outputs()
 
-    def update_presentation(self, session_dir: str, left: int, right: int) -> None:
-        if session_dir:
-            self.update_session(session_dir)
-        self._presented_left, self._presented_right = left, right
-        self._refresh_trials()
-        self.log_activity(f"Case presentation opened ({left} left / {right} right trials)")
-
-    def _refresh_trials(self) -> None:
-        if self._dynamic_total:
-            self.trials_card.set_value(f"{self._dynamic_processed} / {self._dynamic_total}")
-            sub = f"{self._dynamic_processed} of {self._dynamic_total} dynamic trials processed (GCD)"
-        elif self._presented_left or self._presented_right:
-            self.trials_card.set_value(str(self._presented_left + self._presented_right))
-            sub = "Trials in case presentation"
+    def _open_report(self) -> None:
+        from app.services.pdf_report_service import CasePresentationPdfService
+        if self._latest_pdf and self._latest_pdf.is_file():
+            CasePresentationPdfService.open_pdf(self._latest_pdf)
         else:
-            self.trials_card.set_value("0")
-            sub = "No dynamic trials loaded"
-        if self._presented_left or self._presented_right:
-            sub += f"\nPresented — Left: {self._presented_left}  |  Right: {self._presented_right}"
-        self.trials_card.set_subtext(sub)
+            self.navigate_to.emit("patients")
 
-    # Backwards compatible API
-    def update_trials(self, left_count: int, right_count: int) -> None:
-        self.update_presentation("", left_count, right_count)
-
-    def update_processing(self, state: str, detail: str) -> None:
-        title = {"running": "Running", "complete": "Complete", "warning": "Completed with errors",
-                 "error": "Failed", "idle": "Idle"}.get(state, state.title())
-        self.processing_card.set_value(title)
-        self.processing_card.set_subtext(detail or "—")
-        self.processing_status.set_status(_STATUS_DOT.get(state, "idle"), f"Processing: {title}")
-        if state == "running":
-            self.log_activity(detail)
-        else:
-            self.log_activity(f"{title}: {detail}" if detail else f"Processing: {title}")
-
-    def update_processing_status(self, status: str) -> None:
-        self.update_processing(status, "")
-
-    def update_analysis_view(self, category: str, side: str) -> None:
-        self.analysis_card.set_value(category or "—")
-        self.analysis_card.set_subtext(f"{side} — viewed at {_now()}")
-
-    def add_report(self, pdf_path: str) -> None:
-        self._reports.append(pdf_path)
-        self.report_card.set_value(str(len(self._reports)))
-        self.report_card.set_subtext(f"Last: {os.path.basename(pdf_path)}")
-        self.log_activity(f"Report exported: {os.path.basename(pdf_path)}")
+    @Slot(int)
+    def update_trials(self, count: int) -> None:
+        self.trials_card.set_value(str(count) if count >= 0 else "—")
+        self.trials_card.set_subtext("Dynamic trials" if count >= 0 else "Unable to load dynamic trials")
 
     def update_qtm_status(self, connected: bool) -> None:
         if connected:
@@ -267,14 +239,25 @@ class DashboardPage(QScrollArea):
         else:
             self.qtm_card.set_value("Disconnected")
             self.qtm_status.set_status("disconnected", "QTM: Disconnected")
-        if getattr(self, "_qtm_connected", False) != connected:
-            self.log_activity("QTM connected" if connected else "QTM disconnected")
-        self._qtm_connected = connected
+
+    @Slot(str, str)
+    def update_processing_status(self, task: str, filename: str) -> None:
+        if filename:
+            detail = "Labeling gait events" if task == "auto_event" else "Dynamic gait analysis"
+            value, status = filename, "Running"
+        elif task == "queued":
+            value, status, detail = "Queued", "Queued", "Preparing next trial"
+        else:
+            value, status, detail = "Idle", "Idle", "No active processing"
+        self.processing_card.set_value(value)
+        self.processing_card.set_subtext(detail)
+        self.processing_card.setToolTip(filename)
+        self.processing_status.set_status("processing" if task else "idle", f"Processing: {status}")
 
     def apply_theme(self, palette=None, dark: bool = False) -> None:
         """Update dashboard metric cards for theme change."""
         self._is_dark = dark
-        for card in (
+        cards = [
             self.patient_card,
             self.session_card,
             self.trials_card,
@@ -282,5 +265,7 @@ class DashboardPage(QScrollArea):
             self.analysis_card,
             self.report_card,
             self.qtm_card,
-        ):
+        ]
+        for card in cards:
             card.apply_theme(palette, dark)
+

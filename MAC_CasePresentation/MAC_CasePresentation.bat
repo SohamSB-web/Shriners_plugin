@@ -1,6 +1,6 @@
 @echo off
 cd /d "%~dp0"
-rem Use the conda environment created by install_dependencies.bat, if available
+rem Use the conda environment created by pre.bat, if available
 where conda >nul 2>nul && call conda activate python-example >nul 2>nul
 python "%~dp0MAC_CasePresentation.py"
 if errorlevel 1 (

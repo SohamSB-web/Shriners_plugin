@@ -16,12 +16,18 @@
 
 """Original static PDF layout, rendered without a file dialog."""
 import os
+import sys
 from pathlib import Path
 import numpy as np
 import Py3_MathModules as math
 from reportlab.lib.pagesizes import letter
 from reportlab.pdfgen import canvas
 import reportlab.lib.colors as reportlabColors
+
+_project_root = str(Path(__file__).resolve().parents[1])
+if _project_root not in sys.path:
+    sys.path.insert(0, _project_root)
+from app.utils.pdf_paths import pdf_output_path
 
 
 def save_calibration_report(state):
@@ -62,7 +68,8 @@ def save_calibration_report(state):
         + self.valueDataCollectionDate_Day
         + ".pdf"
     )
-    StaticResultsFilename = destination
+    StaticResultsFilename = str(pdf_output_path(destination))
+    state['destination'] = StaticResultsFilename
 
     # Prepare Results Page pdf
     StaticResultsPage = canvas.Canvas(StaticResultsFilename, pagesize=letter)

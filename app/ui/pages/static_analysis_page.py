@@ -283,7 +283,7 @@ class StaticAnalysisPage(QScrollArea):
 
     proceed_to_dynamic = Signal(str, str)  # session_xml_path, static_filename
     session_selected = Signal(str)
-    calibration_state = Signal(str, str)  # "running" | "complete" | "error", detail
+    calibration_completed = Signal(str)  # session XML
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
@@ -2224,7 +2224,6 @@ class StaticAnalysisPage(QScrollArea):
         cond = "BF" if mod == "Barefoot" else mod.replace(" ", "_")
 
         logger.info("Starting static analysis for session: %s, file: %s, condition: %s", self._session_path, self._filename, cond)
-        self.calibration_state.emit("running", f"Static calibration: {self._filename or 'static trial'}")
         self._service.process_static(self._session_path, self._filename, condition=cond)
 
 
@@ -2254,7 +2253,7 @@ class StaticAnalysisPage(QScrollArea):
         if status.step == "complete" or status.completed:
             self._progress_bar.setValue(100)
             self._update_completion_details()
-            self.calibration_state.emit("complete", f"Static calibration complete: {self._filename or 'static trial'}")
+            self.calibration_completed.emit(self._session_path)
             QTimer.singleShot(300, lambda g=self._analysis_generation: self._show_completion_view() if g == self._analysis_generation else None)
         elif status.step == "error":
             self._live_status.setText("● Error")
@@ -2264,7 +2263,6 @@ class StaticAnalysisPage(QScrollArea):
             if status.errors:
                 err_msg += f"\n{status.errors[-1]}"
             self._step_desc.setText(err_msg)
-            self.calibration_state.emit("error", f"Static calibration failed: {status.message}")
 
     def _show_completion_view(self) -> None:
         self._stack.setCurrentWidget(self._completion_widget)
@@ -2299,7 +2297,6 @@ class StaticAnalysisPage(QScrollArea):
         self._comp_coord_lbl.setText(self._coord_combo.currentText())
 
     def _on_error(self, err_msg: str) -> None:
-        self.calibration_state.emit("error", f"Static calibration failed: {err_msg}")
         self._live_status.setText("● Error")
         self._live_status.setStyleSheet("color: #EF4444; border: none; padding: 4px 12px; min-height: 20px;")
         self._step_desc.setText(err_msg)
