@@ -154,33 +154,52 @@ def write_events_to_c3d(c3d_path, events, frame_rate=120.0, offset=0):
         return False
 
 
-def process_trial(qtm_path):
-    # set up per-trial logging
+def _report(message, *args):
+    """Status visible in the app's processing log even before the per-trial log exists."""
+    text = message % args if args else message
+    print(text, flush=True)
+    logger.info(text)
+
+
+def process_trial(qtm_path, replace_existing=False):
+    """Detect gait events for one trial and commit them as a new event revision.
+
+    Returns True when the trial was handled (events committed, nothing to
+    detect, or an existing revision intentionally kept) and False when the
+    inputs needed for detection could not be read or detection failed.
+
+    Detection always runs on the trial's raw marker/force data over the full
+    capture; previously saved events are never used as inputs. A committed
+    revision that holds no events (e.g. after "Remove All Events") is re-
+    detected. A revision that holds events is kept unless ``replace_existing``
+    is set by an explicit per-trial re-run, so a bulk run never overwrites
+    reviewed events. The result is saved locally only: QTM is neither read nor
+    written here, that takes an explicit sync or push in the app.
+    """
     dirname = os.path.dirname(qtm_path)
     base = os.path.splitext(os.path.basename(qtm_path))[0]
     from app.services.event_service import load_trial_events
     existing = load_trial_events(dirname, os.path.basename(qtm_path))
-    if existing and (existing["events"] or existing["meta"].get("intentional_deletion")):
-        logger.info("Keeping the existing event revision for %s", base)
-        return
-    # The store imports recognized gait labels. An unsupported manual annotation
-    # or header-only event must also survive an unattended auto-label run.
-    source = Path(qtm_path).with_suffix(".c3d")
-    if source.is_file():
-        import ezc3d
-        recording = ezc3d.c3d(str(source))
-        group = recording["parameters"].get("EVENT", {})
-        used = group.get("USED", {}).get("value", [len(group.get("LABELS", {}).get("value", []))])
-        header_labels = recording["header"]["events"]["events_label"]
-        if int(used[0]) > 0 or any(str(label).strip() for label in header_labels):
-            logger.info("Keeping existing C3D annotations for %s", base)
-            return
-    from app.services.event_sync_service import observe_session_events
+    if existing and existing["events"] and not replace_existing:
+        _report("[STAGE 7] %s: kept the existing %d-event revision; use 'Re-run Auto-Labeling' on this "
+                "trial to replace it with a fresh detection", base, len(existing["events"]))
+        return True
     if existing is None:
-        _, _, _, remote_events, _ = observe_session_events(dirname, [os.path.basename(qtm_path)])
-        if remote_events:
-            logger.info("Keeping events imported from the matching QTM timeline for %s", base)
-            return
+        # No committed revision yet: the store imports recognized gait labels,
+        # so anything left is an unsupported manual annotation or header-only
+        # C3D event, which saving would overwrite. Once a revision exists
+        # the store is authoritative and the C3D EVENT group is its projection.
+        source = Path(qtm_path).with_suffix(".c3d")
+        if source.is_file():
+            import ezc3d
+            recording = ezc3d.c3d(str(source))
+            group = recording["parameters"].get("EVENT", {})
+            used = group.get("USED", {}).get("value", [len(group.get("LABELS", {}).get("value", []))])
+            header_labels = recording["header"]["events"]["events_label"]
+            if int(used[0]) > 0 or any(str(label).strip() for label in header_labels):
+                _report("[STAGE 7] FAILED: %s.c3d holds event annotations the app does not recognize as gait "
+                        "events; they were kept. Remove or rename them in QTM and export the C3D again", base)
+                return False
     expected_revision = existing["meta"]["event_revision"] if existing else 0
     events_dir = os.path.join(dirname, "Events")
     os.makedirs(events_dir, exist_ok=True)
@@ -205,13 +224,17 @@ def process_trial(qtm_path):
     dir_path = os.path.dirname(qtm_path)
     session_xml = os.path.join(dir_path, "session.xml")
     if not os.path.exists(session_xml):
-        logger.error(f"[STAGE 1] FAILED: session.xml not found for {qtm_path}")
-        return
+        _report(f"[STAGE 1] FAILED: session.xml not found for {qtm_path}")
+        return False
     filename = os.path.basename(qtm_path)
-    fields = extract_fields_by_filename(session_xml, filename, False)
+    try:
+        fields = extract_fields_by_filename(session_xml, filename, False)
+    except Exception as e:
+        _report(f"[STAGE 1] FAILED: unable to read trial data for {filename}: {e}")
+        return False
     if fields is None:
-        logger.error(f"[STAGE 1] FAILED: unable to read fields for {qtm_path}")
-        return
+        _report(f"[STAGE 1] FAILED: {filename} is not listed in session.xml or its data could not be read")
+        return False
     frame_rate = fields.get("Capture_Frequency", 0)
     n_frames = fields.get("Frames", 0)
     logger.info(f"[STAGE 1] File loaded: {filename} | Frame rate: {frame_rate} fps | Total frames: {n_frames}")
@@ -264,22 +287,25 @@ def process_trial(qtm_path):
         logger.warning("[STAGE 2] Toe markers not found; events requiring those markers will be omitted.")
 
     # ── STAGE 3-6: Detection → Pairing → Zone filter → Validation ───────────
+    # Search the whole capture. The extractor narrows 'First Frame'/'Last Frame'
+    # to the span of already-saved events (for GCD cycle slicing), which would
+    # stop a re-run from finding events outside the ones that remain.
     try:
         event_list, detection_meta = gait.detect_bilateral_gait_events(
             fields,
             GAIT_EVENT_MARKER_NAMES,
             frame_rate=frame_rate,
-            start_frame=fields.get('First Frame', 0),
-            end_frame=fields.get('Last Frame', None),
+            start_frame=0,
+            end_frame=int(fields['Frames']),
             ap_axis='auto',
             fp_data=fields.get('FP'),
             fp_fz_threshold=20.0,
         )
     except Exception as e:
-        logger.error(f"[STAGE X] FAILED: auto detection error: {e}")
         import traceback
         logger.error(traceback.format_exc())
-        return
+        _report(f"[STAGE X] FAILED: auto detection error: {e}")
+        return False
 
     # report metadata
     logger.info(f"[STAGE 3] Zone: {detection_meta.get('zone_frames')} "
@@ -314,6 +340,19 @@ def process_trial(qtm_path):
     print(f"Detection results: {det_summary}")
     logger.info(f"[STAGE 5] Final event list: {det_summary}")
 
+    if not event_list and existing and existing["events"]:
+        logger.info(f"[STAGE 7] Markers used: {GAIT_EVENT_MARKER_NAMES}")
+        _report(f"[STAGE 7] FAILED: no gait events found in the marker and force-plate data; the "
+                f"{len(existing['events'])} saved events were kept. Check the heel, toe and pelvis markers")
+        return False
+    if not event_list and existing is not None:
+        # Nothing new to commit; keep the current revision (and an explicit
+        # deletion) as it is rather than writing an identical empty revision.
+        _report(f"[STAGE 7] {base}: no gait events detected from the marker/force data "
+                f"(raw R_HS={detection_meta.get('raw_R_HS', 0)} L_HS={detection_meta.get('raw_L_HS', 0)}); "
+                f"saved events left unchanged. Markers used: {GAIT_EVENT_MARKER_NAMES}")
+        return True
+
     # ── Write sidecar JSON ───────────────────────────────────────────────────
     offset = fields.get('initial_frame_offset', 0)
     # Detection returns relative array indices; QTM displays absolute timeline frames.
@@ -340,16 +379,18 @@ def process_trial(qtm_path):
             })
         from app.services.event_service import save_trial_events
         saved = save_trial_events(dirname, os.path.basename(qtm_path), serialisable,
-                                  detection_meta, provenance="auto_label", expected_revision=expected_revision)
+                                  detection_meta, provenance="auto_label", expected_revision=expected_revision,
+                                  enqueue=False)
         logger.info("Events committed locally at revision %s", saved["meta"]["event_revision"])
-    except Exception:
+    except Exception as e:
         logger.exception("Event transaction failed; detection was not reported saved")
-        raise
+        _report(f"[STAGE 7] FAILED: the detected events could not be saved: {e}")
+        return False
 
     total_events = len(event_list)
     if total_events == 0:
-        logger.info("[STAGE 7] COMPLETE. No events detected.")
-        return
+        _report(f"[STAGE 7] {base}: no gait events detected from the marker/force data")
+        return True
 
     # JSON and C3D exports are verified, recoverable projections of the committed revision.
     if saved["meta"].get("projection_error"):
@@ -371,13 +412,8 @@ def process_trial(qtm_path):
             for v in detection_meta.get('sequence_violations', []):
                 logger.warning(f"[SEQUENCE] {v}")
 
-    # Check the same measurement before reporting synchronization status.
-    _, message, _, _, info = observe_session_events(dirname, [os.path.basename(qtm_path)])
-    status = info["meta"]["event_sync_status"] if info else "Events Saved"
-    if "Pending" in status:
-        status = "Events Saved"
-    logger.info("[STAGE 7] %s: %d committed events — %s (%s)", base, total_events, status, message)
-    print(f"[STAGE 7] {base}: {total_events} events committed — {status}")
+    _report(f"[STAGE 7] {base}: {total_events} events detected and saved; QTM was not changed")
+    return True
 
 
 def main():
@@ -389,6 +425,9 @@ def main():
     parser.add_argument('--filename', '-n', help="name of the .qtm file")
     # GUI helper passes -t BF by default; ignore it
     parser.add_argument('--t', '-t', help="unused (buffer parameter)", default=None)
+    parser.add_argument('--replace-existing', action='store_true',
+                        help="replace a saved revision that holds events with a fresh detection "
+                             "(explicit per-trial re-run); empty revisions are always re-detected")
     args = parser.parse_args()
 
     file_list = []
@@ -409,8 +448,10 @@ def main():
     else:
         parser.error("Must supply --file or both --sessionPath and --filename")
 
+    ok = True
     for path in file_list:
-        process_trial(path)
+        ok = process_trial(path, replace_existing=args.replace_existing) is not False and ok
+    sys.exit(0 if ok else 1)
 
 if __name__ == '__main__':
     main()

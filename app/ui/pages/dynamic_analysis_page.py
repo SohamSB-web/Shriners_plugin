@@ -37,13 +37,15 @@ from PySide6.QtWidgets import (
 )
 
 from app.models.data_models import ProcessingStatus
+from app.services.event_store import EventStore
 from app.services.event_service import (
+    gcd_is_outdated,
     get_session_events_summary,
     load_trial_events,
     send_events_to_qtm,
-    sync_qtm_events_to_session,
     trial_names_match,
 )
+from app.services.event_sync_service import sync_qtm_events_to_session
 from app.services.force_plate_detection import detect_plate_sides
 from app.services.qtm_metadata_service import get_session_dynamic_trials
 from app.services.pdf_report_service import CasePresentationPdfService
@@ -75,6 +77,16 @@ from app.ui.widgets.force_plate_dialog import ForcePlateConfigDialog
 from app.ui.widgets.trial_row import TrialRowWidget
 
 logger = logging.getLogger(__name__)
+
+# (events labeled, trial's own GCD on disk) -> displayed trial status
+TRIAL_STATUS = {
+    (False, False): "PENDING",
+    (True, False): "EVENTS LABELED",
+    (True, True): "COMPLETE",
+    (False, True): "REVIEW REQUIRED",
+}
+GCD_OUTDATED = "REVIEW REQUIRED"  # events changed since the trial's GCD was generated
+GCD_OUTDATED_HINT = "Events changed since the GCD was generated. Process the trial again to update its results."
 
 
 class DynamicAnalysisPage(QScrollArea):
@@ -113,20 +125,28 @@ class DynamicAnalysisPage(QScrollArea):
         self._processed_success_count: int = 0
         self._processed_error_count: int = 0
         self._failed_trials: List[str] = []
+        self._running_status: Dict[str, str] = {}  # trial -> PROCESSING / LABELING while its job runs
+        self._failure_facts: Dict[str, tuple] = {}  # trial -> its events/GCD as they were when it failed
+        self._failure_reasons: Dict[str, str] = {}
+        self._replace_events: set[str] = set()  # trials whose saved events a confirmed re-run may replace
+        self._facts_at_start: tuple = ()  # facts of the trial being processed, when its job started
+        self._auto_label_results: List[Tuple[bool, str]] = []  # (succeeded, message) per trial of this run
 
         # Processing service
         self._service = GaitProcessingService()
 
 
-        # Real-time QTM timeline event synchronization & file watching
-        self._is_syncing_events: bool = False
+        # Watches the session's own files only. QTM events are imported solely by "Sync from QTM".
         self._fs_watcher = QFileSystemWatcher(self)
         self._fs_watcher.fileChanged.connect(self._on_fs_file_changed)
         self._fs_watcher.directoryChanged.connect(self._on_fs_directory_changed)
 
-        self._qtm_sync_timer = QTimer(self)
-        self._qtm_sync_timer.setInterval(3000)  # poll every 3 seconds — QTM sync doesn't need sub-second latency
-        self._qtm_sync_timer.timeout.connect(self._poll_qtm_events_sync)
+        # Coalesces bursts of directory notifications into one status check.
+        self._status_refresh_timer = QTimer(self)
+        self._status_refresh_timer.setSingleShot(True)
+        self._status_refresh_timer.setInterval(250)
+        self._status_refresh_timer.timeout.connect(self._refresh_trial_statuses)
+        QApplication.instance().applicationStateChanged.connect(self._on_application_state_changed)
 
         self._init_ui()
         from app.ui.widgets.smooth_scroll import apply_smooth_scroll
@@ -314,7 +334,7 @@ class DynamicAnalysisPage(QScrollArea):
             self._sync_qtm_btn.setIcon(QIcon(str(refresh_icon_path)))
         self._sync_qtm_btn.setCursor(Qt.PointingHandCursor)
         self._sync_qtm_btn.setFont(QFont(FONT_FAMILY, FONT_SIZE_SMALL, QFont.Bold))
-        self._sync_qtm_btn.setToolTip("Pull latest gait events directly from the live QTM timeline for the active trial")
+        self._sync_qtm_btn.setToolTip("Import the events, including deletions, of the trial currently open in QTM. QTM edits are never imported automatically.")
         self._sync_qtm_btn.clicked.connect(self._on_sync_from_qtm_clicked)
         trials_section_header.addWidget(self._sync_qtm_btn)
 
@@ -482,9 +502,8 @@ class DynamicAnalysisPage(QScrollArea):
         self._completion_label = QLabel("")
         self._completion_label.setObjectName("valueLabel")
         self._completion_label.setFont(QFont(FONT_FAMILY, FONT_SIZE_BODY, FONT_WEIGHT_MEDIUM))
-        action_row.addWidget(self._completion_label)
-
-        action_row.addStretch()
+        self._completion_label.setWordWrap(True)  # failure messages are long
+        action_row.addWidget(self._completion_label, 1)
 
         self._auto_label_action_btn = QPushButton("Auto-Label Events")
         self._auto_label_action_btn.setObjectName("secondaryButton")
@@ -552,7 +571,12 @@ class DynamicAnalysisPage(QScrollArea):
         self._analysis_generation += 1
         self._service.invalidate()
         self._bind_processing_context()
-        self._qtm_sync_timer.stop()
+        self._status_refresh_timer.stop()
+        self._running_status.clear()
+        self._failure_facts.clear()
+        self._failure_reasons.clear()
+        self._replace_events.clear()
+        self._auto_label_results.clear()
         paths = self._fs_watcher.files() + self._fs_watcher.directories()
         if paths:
             self._fs_watcher.removePaths(paths)
@@ -603,6 +627,7 @@ class DynamicAnalysisPage(QScrollArea):
         """
         context = str(Path(session_xml_path).resolve())
         if self._session_path and os.path.normcase(self._session_path) == os.path.normcase(context):
+            self._refresh_trial_statuses(reload_events=True)
             return
         self.clear_session()
         self._session_path = context
@@ -636,7 +661,7 @@ class DynamicAnalysisPage(QScrollArea):
 
         # ── Background worker: all disk I/O happens off the main thread ──────
         from PySide6.QtCore import QRunnable, QThreadPool, QObject, Signal
-        from app.services.session_organizer import find_gcd_file, find_all_gcd_files
+        from app.services.session_organizer import find_all_gcd_files
 
         generation = self._analysis_generation
 
@@ -659,14 +684,12 @@ class DynamicAnalysisPage(QScrollArea):
                     for t in trials_info:
                         fname = t["filename"]
                         stem  = t["stem"]
-                        gcd   = find_gcd_file(self._sdir, stem)
                         ev    = load_trial_events(self._sdir, fname)
                         try:  # which foot struck each plate, from the exported C3D
                             fp_auto = detect_plate_sides(Path(self._sdir) / f"{stem}.c3d")
                         except Exception:
                             fp_auto = None
-                        enriched.append({**t, "_gcd_exists": gcd is not None and gcd.is_file(),
-                                         "_ev_info": ev, "_fp_auto": fp_auto})
+                        enriched.append({**t, "_ev_info": ev, "_fp_auto": fp_auto})
                         self.signals.progress.emit((self._gen, len(enriched), len(trials_info)))
                     gcd_files = find_all_gcd_files(self._sdir)
                     payload = {"generation": self._gen, "trials": enriched,
@@ -720,20 +743,16 @@ class DynamicAnalysisPage(QScrollArea):
         for i, t in enumerate(payload["trials"]):
             fname  = t["filename"]
             strike = t.get("comment", "")
-            status = "COMPLETE" if t["_gcd_exists"] else "READY"
             ev_info = t["_ev_info"]
 
             row = TrialRowWidget(
                 trial_id=f"#{i+1}",
                 name=fname,
                 metadata=t.get("metadata_str", ""),
-                status=status,
                 selected=(i == 0),
                 strike=strike,
             )
             row.set_events_info(ev_info)
-            if ev_info and ev_info.get("total_events", 0) > 0 and status == "READY":
-                row.set_status("EVENTS LABELED")
 
             row.view_events_clicked.connect(self._on_view_trial_events)
             row.auto_label_clicked.connect(self._on_single_trial_auto_label)
@@ -744,6 +763,7 @@ class DynamicAnalysisPage(QScrollArea):
             self._trials_container.addWidget(row)
             self._trial_rows[fname] = row
             self._trial_metadata[fname] = t
+            self._refresh_trial_status(fname)
 
             c_lower = strike.lower()
             fp_auto = t.get("_fp_auto")
@@ -780,11 +800,6 @@ class DynamicAnalysisPage(QScrollArea):
             self._trial_load_bar.hide()
             self._trial_load_panel.show()
 
-        # Start live background QTM sync timer and trigger initial check
-        if hasattr(self, "_qtm_sync_timer"):
-            self._qtm_sync_timer.start(3000)
-            self._schedule(800, self._poll_qtm_events_sync)
-
     def _select_all_trials(self) -> None:
         for row in self._trial_rows.values():
             row.set_selected(True)
@@ -792,6 +807,84 @@ class DynamicAnalysisPage(QScrollArea):
     def _deselect_all_trials(self) -> None:
         for row in self._trial_rows.values():
             row.set_selected(False)
+
+    # ═══════════════════════════════════════════════════════════════════
+    #  Trial Status (always derived, never stored)
+    # ═══════════════════════════════════════════════════════════════════
+
+    def _trial_facts(self, filename: str) -> tuple:
+        """Current (events labeled, GCD exists, event revision, GCD timestamp) for one trial."""
+        from app.services.session_organizer import find_gcd_file
+        info = self._trial_rows[filename].events_info or {}
+        # Pass the full filename: the lookup strips one extension, so a bare stem
+        # such as "Dynamic 1.5" would resolve to the GCD of "Dynamic 1".
+        gcd = find_gcd_file(self._get_session_dir(), filename)
+        try:
+            stamp = gcd.stat().st_mtime_ns if gcd else None
+        except OSError:  # deleted between the lookup and the stat
+            stamp = None
+        return (info.get("total_events", 0) > 0, stamp is not None,
+                info.get("meta", {}).get("event_revision"), stamp)
+
+    def _refresh_trial_status(self, filename: str) -> None:
+        """Derive one trial's status from its running job, its events and its GCD on disk."""
+        row = self._trial_rows.get(filename)
+        if row is None:
+            return
+        status, hint = self._running_status.get(filename), ""
+        if status is None:
+            facts = self._trial_facts(filename)
+            # A failure stays visible until the trial's events or GCD actually change.
+            if self._failure_facts.get(filename) == facts:
+                status, hint = "FAILED", self._failure_reasons.get(filename, "")
+            else:
+                self._failure_facts.pop(filename, None)
+                status = TRIAL_STATUS[facts[:2]]
+                if facts[1] and self._is_gcd_outdated(filename, facts[3]):
+                    status, hint = GCD_OUTDATED, GCD_OUTDATED_HINT
+        row.set_status(status, hint)
+
+    def _is_gcd_outdated(self, filename: str, gcd_stamp: int) -> bool:
+        try:
+            return gcd_is_outdated(self._get_session_dir(), filename, gcd_stamp)
+        except Exception as error:  # unreadable history must not be shown as an up-to-date result
+            logger.warning("Could not compare the GCD of %s with its events: %s", filename, error)
+            return True
+
+    def _refresh_trial_statuses(self, reload_events: bool = False) -> None:
+        """Re-check every trial, optionally re-reading saved events changed outside the app."""
+        if self._loading_trials or not self._session_path:
+            return
+        for filename in list(self._trial_rows):
+            if reload_events:
+                self._reload_trial_events(filename)
+            self._refresh_trial_status(filename)
+        if reload_events:
+            self._update_events_summary_badge()
+
+    def _reload_trial_events(self, filename: str) -> None:
+        from app.services.session_organizer import find_event_results_file
+        session_dir = self._get_session_dir()
+        row = self._trial_rows[filename]
+        try:
+            if (row.events_info is None and EventStore(session_dir).read(filename) is None
+                    and find_event_results_file(session_dir, filename) is None):
+                return  # still unlabeled: skip the costly C3D import fallback
+            row.set_events_info(load_trial_events(session_dir, filename))
+        except Exception as error:
+            logger.warning("Could not re-read events for %s: %s", filename, error)
+
+    def _mark_trial_failed(self, filename: str, reason: str = "") -> None:
+        self._running_status.pop(filename, None)
+        self._failure_reasons[filename] = reason
+        if filename in self._trial_rows:
+            self._failure_facts[filename] = self._trial_facts(filename)
+            self._refresh_trial_status(filename)
+
+    def _on_application_state_changed(self, state) -> None:
+        # Hidden pages are refreshed by showEvent instead.
+        if state == Qt.ApplicationActive and self.isVisible():
+            self._refresh_trial_statuses(reload_events=True)
 
     def _update_events_summary_badge(self) -> None:
         """Refresh dynamic trials event detection count badge from in-memory row state."""
@@ -817,6 +910,14 @@ class DynamicAnalysisPage(QScrollArea):
     #  Auto Event Labeling Handlers
     # ═══════════════════════════════════════════════════════════════════
 
+    def _job_active(self) -> bool:
+        """Tell the user to wait when a job is running: it reads the events that would be changed."""
+        if not (self._running_status or self._processing_queue or not self._proc_panel.isHidden()):
+            return False
+        QMessageBox.information(self, "Processing in Progress",
+                                "Wait for the current processing to finish, or cancel it, then try again.")
+        return True
+
     def _on_auto_label_clicked(self) -> None:
         """Run auto event labeling for selected trials (or all if none selected)."""
         selected_files = [
@@ -826,10 +927,31 @@ class DynamicAnalysisPage(QScrollArea):
         if not selected_files:
             selected_files = list(self._trial_rows.keys())
 
-        if not selected_files:
+        if not selected_files or self._job_active():
             return
 
+        labeled = [f for f in selected_files if (self._trial_rows[f].events_info or {}).get("total_events", 0)]
+        self._replace_events = set()
+        if labeled:
+            others = len(selected_files) - len(labeled)
+            answer = QMessageBox.question(
+                self, "Re-run Auto-Labeling",
+                f"{len(labeled)} of the {len(selected_files)} trials to label already have events:\n"
+                + "\n".join(labeled[:10]) + ("\n…" if len(labeled) > 10 else "") + "\n\n"
+                "Replace them with a fresh detection from the marker and force-plate data? "
+                "The current versions stay in the event history and QTM is not changed."
+                + (f"\n\nChoose No to keep them and label only the other {others} trial(s)." if others else ""),
+                QMessageBox.Yes | QMessageBox.No | (QMessageBox.Cancel if others else QMessageBox.NoButton),
+                QMessageBox.No)
+            if answer == QMessageBox.Yes:
+                self._replace_events = set(labeled)
+            elif answer == QMessageBox.No and others:
+                selected_files = [f for f in selected_files if f not in labeled]
+            else:
+                return
+
         self._processing_queue = [("auto_event", f) for f in selected_files]
+        self._begin_auto_label_run()
         self._proc_panel.setVisible(True)
         self._process_btn.setEnabled(False)
         self._auto_label_action_btn.setEnabled(False)
@@ -840,12 +962,30 @@ class DynamicAnalysisPage(QScrollArea):
 
         self._process_next_in_queue()
 
+    def _begin_auto_label_run(self) -> None:
+        # The completion line must report this run, not an earlier GCD run.
+        self._auto_label_results.clear()
+        self._processed_success_count = self._processed_error_count = 0
+        self._failed_trials.clear()
+        self._last_completion_message = ""
+
     def _on_single_trial_auto_label(self, filename: str) -> None:
         """Run auto event labeling for a single specific trial."""
-        if not filename or filename not in self._trial_rows:
+        if not filename or filename not in self._trial_rows or self._job_active():
+            return
+        info = self._trial_rows[filename]._events_info or {}
+        count = info.get("total_events", 0)
+        if count and QMessageBox.question(
+                self, "Re-run Auto-Labeling",
+                f"{filename} has {count} saved events. Replace them with a fresh detection from the "
+                "marker and force-plate data? The current version stays in the event history and QTM is not changed.",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             return
 
         self._processing_queue = [("auto_event", filename)]
+        # An explicit single-trial request re-detects even when events exist.
+        self._replace_events = {filename}
+        self._begin_auto_label_run()
         self._proc_panel.setVisible(True)
         self._process_btn.setEnabled(False)
         self._auto_label_action_btn.setEnabled(False)
@@ -895,8 +1035,7 @@ class DynamicAnalysisPage(QScrollArea):
         row = self._trial_rows.get(trial_filename)
         if row:
             row.set_events_info(ev_info)
-            if ev_info.get("total_events", 0) > 0 and row._status in ("READY", "SELECTED"):
-                row.set_status("EVENTS LABELED")
+            self._refresh_trial_status(trial_filename)
         self._update_events_summary_badge()
 
     def _on_push_trial_events_to_qtm(self, trial_filename: str) -> None:
@@ -923,6 +1062,7 @@ class DynamicAnalysisPage(QScrollArea):
         if updated and updated["meta"].get("event_sync_status") == "QTM Conflict":
             self._review_event_conflict(trial_filename)
         elif ok:
+            self._completion_label.clear()
             QMessageBox.information(self, "QTM Events", msg)
         else:
             QMessageBox.warning(self, "QTM Events", msg)
@@ -955,160 +1095,61 @@ class DynamicAnalysisPage(QScrollArea):
             QMessageBox.warning(self, "QTM Events", str(error))
 
     def _on_single_trial_pull_from_qtm(self, trial_filename: str) -> None:
-        """
-        Explicitly pull events from QTM timeline for a single trial (invoked from row context menu).
-        """
-        if not self._session_path:
-            return
-        session_dir = self._get_session_dir()
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        try:
-            updated, msg, matched_file, clean_events, ev_info = sync_qtm_events_to_session(
-                session_dir=session_dir,
-                trial_filenames=[trial_filename],
-                port=50052,
-                force=True,
-            )
-        finally:
-            QApplication.restoreOverrideCursor()
-
-        if trial_filename and (ev_info is None or ev_info.get("meta", {}).get("event_sync_status") == "QTM Conflict"):
-            self._review_event_conflict(trial_filename)
-            return
-
-        if updated or (ev_info and ev_info.get("events")):
-            row = self._trial_rows.get(trial_filename)
-            if row and ev_info:
-                if ev_info.get("total_events", 0) == 0:
-                    QMessageBox.information(
-                        self,
-                        "QTM Timeline Empty",
-                        f"No events were found on the QTM timeline for '{trial_filename}'.\n\n"
-                        "Existing labeled events in the application were preserved.",
-                    )
-                    return
-                row.set_events_info(ev_info)
-                if row._status in ("READY", "SELECTED"):
-                    row.set_status("EVENTS LABELED")
-            self._update_events_summary_badge()
-            QMessageBox.information(
-                self,
-                "Events Synced from QTM",
-                f"✓ Successfully pulled {len(clean_events)} event(s) from QTM timeline for {trial_filename}!\n\n"
-                f"Details: {msg}",
-            )
-        else:
-            QMessageBox.warning(
-                self,
-                "QTM Sync Notice",
-                f"Could not pull events for '{trial_filename}':\n\n{msg}\n\n"
-                "Please ensure QTM is running and has this trial open.",
-            )
+        """Row menu: import QTM events for this trial, which must be the one open in QTM."""
+        self._sync_from_qtm([trial_filename])
 
     def _on_sync_from_qtm_clicked(self) -> None:
-        """
-        Manual toolbar trigger: pull events from QTM timeline for the active trial in QTM.
-        """
-        if not self._session_path or not self._trial_rows:
+        """Toolbar: import QTM events for whichever trial of this session is open in QTM."""
+        self._sync_from_qtm(list(self._trial_rows))
+
+    def _sync_from_qtm(self, trial_filenames: List[str]) -> None:
+        """The only place where events edited or deleted in QTM enter the app."""
+        if not self._session_path or not trial_filenames or self._job_active():
             return
-        session_dir = self._get_session_dir()
+
+        def confirm_empty(trial, saved_count):
+            QApplication.restoreOverrideCursor()
+            try:
+                return QMessageBox.question(
+                    self, "QTM Timeline Is Empty",
+                    f"'{trial}' has no gait events in QTM, but {saved_count} are saved in the app.\n\n"
+                    f"Remove all {saved_count} saved events to match QTM?",
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes
+            finally:
+                QApplication.setOverrideCursor(Qt.WaitCursor)
+
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
-            trial_names = list(self._trial_rows.keys())
-            updated, msg, matched_file, clean_events, ev_info = sync_qtm_events_to_session(
-                session_dir=session_dir,
-                trial_filenames=trial_names,
-                port=50052,
-                force=True,
-            )
-        finally:
+            result = sync_qtm_events_to_session(self._get_session_dir(), trial_filenames, confirm_empty=confirm_empty)
+        except Exception as error:
+            logger.exception("Sync from QTM failed")
             QApplication.restoreOverrideCursor()
+            QMessageBox.warning(self, "Sync from QTM Failed", f"{error}\n\nThe saved events were not changed.")
+            return
+        QApplication.restoreOverrideCursor()
+        logger.info("Sync from QTM: %s %s: %s", result.status, result.trial, result.message)
 
-        if matched_file and (ev_info is None or ev_info.get("meta", {}).get("event_sync_status") == "QTM Conflict"):
-            self._review_event_conflict(matched_file)
+        if result.status in ("unavailable", "failed"):
+            QMessageBox.warning(self, "Sync from QTM Failed",
+                                f"{result.message}\n\nThe saved events were not changed.")
             return
-
-        if matched_file and matched_file in self._trial_rows and ev_info:
-            row = self._trial_rows[matched_file]
-            if ev_info.get("total_events", 0) == 0:
-                QMessageBox.information(
-                    self,
-                    "QTM Timeline Empty",
-                    f"No events were found on the QTM timeline for '{matched_file}'.\n\n"
-                    "Existing labeled events in the application were preserved.",
-                )
-                return
-            row.set_events_info(ev_info)
-            if row._status in ("READY", "SELECTED"):
-                row.set_status("EVENTS LABELED")
-            self._update_events_summary_badge()
-            QMessageBox.information(
-                self,
-                "QTM Events Synced",
-                f"✓ Successfully synced {len(clean_events)} event(s) from QTM for trial:\n'{matched_file}'\n\n"
-                f"Details: {msg}",
-            )
-        else:
-            QMessageBox.information(
-                self,
-                "QTM Sync Status",
-                f"{msg}\n\n"
-                "Tip: Ensure the desired trial is actively open in QTM with events marked on its timeline.",
-            )
-
-    def _poll_qtm_events_sync(self) -> None:
-        """
-        Background poll: check if events on the QTM timeline have been modified
-        for the currently active trial in QTM, and auto-update the GUI row if so.
-        """
-        if self._loading_trials:
+        row = self._trial_rows.get(result.trial)
+        if row and result.info:
+            self._on_trial_events_updated(result.trial, result.info)
+        if result.status == "kept":
             return
-        if getattr(self, "_is_syncing_events", False):
-            return
-        if not self._session_path or not self._trial_rows:
-            return
-        # Don't poll while an active pipeline job is executing
-        if hasattr(self, "_proc_panel") and self._proc_panel.isVisible():
-            return
-        if self._processing_queue:
-            return
-
-        session_dir = self._get_session_dir()
-        if not session_dir.is_dir():
-            return
-
-        from app.services.event_sync_service import start_event_observation
-        self._is_syncing_events = True
-        generation = self._analysis_generation
-        self._event_sync_worker = start_event_observation(
-            session_dir, list(self._trial_rows),
-            lambda result: self._on_event_sync_observed(generation, result),
-            lambda trial: self._on_event_sync_started(generation, trial))
-
-    def _on_event_sync_started(self, generation, trial):
-        pass
-
-    def _on_event_sync_observed(self, generation, result):
-        self._is_syncing_events = False
-        self._event_sync_worker = None
-        if generation != self._analysis_generation:
-            return
-        updated, message, trial, events, info = result
-        if info and trial in self._trial_rows:
-            self._trial_rows[trial].set_events_info(info)
-            if info.get("total_events", 0) > 0 and self._trial_rows[trial]._status in ("READY", "SELECTED"):
-                self._trial_rows[trial].set_status("EVENTS LABELED")
-            self._update_events_summary_badge()
-        if message != getattr(self, "_last_event_sync_notice", None):
-            logger.info("QTM event observation: %s", message)
-            self._last_event_sync_notice = message
+        self._completion_label.clear()  # it described the events before this sync
+        message = f"{result.trial}: {result.message}"
+        if row and row._status == GCD_OUTDATED:
+            message += f"\n\n{GCD_OUTDATED_HINT}"
+        QMessageBox.information(self, "Sync from QTM", message)
 
     def _setup_fs_watcher(self, session_dir: Path) -> None:
         paths = self._fs_watcher.files() + self._fs_watcher.directories()
         if paths:
             self._fs_watcher.removePaths(paths)
         self._event_projection_stamps = {}
-        for directory in (session_dir, session_dir / "Events"):
+        for directory in (session_dir, session_dir / "Events", session_dir / "GCD"):
             if directory.is_dir():
                 self._fs_watcher.addPath(str(directory))
                 for path in directory.glob("auto_event_*_results.json"):
@@ -1147,9 +1188,10 @@ class DynamicAnalysisPage(QScrollArea):
             return
         session = Path(self._session_path).parent.resolve()
         directory = Path(dir_path).resolve()
-        if directory not in {session, session / "Events"}:
+        if directory not in {session, session / "Events", session / "GCD"}:
             return
-        for folder in (session, session / "Events"):
+        self._status_refresh_timer.start()  # a GCD may have been added, renamed or deleted
+        for folder in (session, session / "Events", session / "GCD"):
             if not folder.is_dir():
                 continue
             if str(folder) not in self._fs_watcher.directories():
@@ -1160,14 +1202,7 @@ class DynamicAnalysisPage(QScrollArea):
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
-        if hasattr(self, "_qtm_sync_timer") and self._session_path:
-            if not self._qtm_sync_timer.isActive():
-                self._qtm_sync_timer.start(1200)
-
-    def hideEvent(self, event) -> None:
-        super().hideEvent(event)
-        if hasattr(self, "_qtm_sync_timer") and self._qtm_sync_timer.isActive():
-            self._qtm_sync_timer.stop()
+        self._refresh_trial_statuses(reload_events=True)
 
     # ═══════════════════════════════════════════════════════════════════
     #  Processing Workflow
@@ -1229,6 +1264,8 @@ class DynamicAnalysisPage(QScrollArea):
         self._processed_success_count = 0
         self._processed_error_count = 0
         self._failed_trials.clear()
+        self._replace_events.clear()
+        self._auto_label_results.clear()
 
         queue: List[Tuple[str, str]] = []
         if self._opt_auto_events.isChecked():
@@ -1337,7 +1374,8 @@ class DynamicAnalysisPage(QScrollArea):
                 self._completion_label.setText(
                     self._last_completion_message or "✓ Processing complete — proceed to Patients && Sessions"
                 )
-                self._completion_label.setStyleSheet("")
+                failed = any(not ok for ok, _ in self._auto_label_results)
+                self._completion_label.setStyleSheet("color: #EF4444; font-weight: bold;" if failed else "")
 
             # If any GCD exists, show view_pres_btn and export_pdf_btn
             session_dir = Path(os.path.dirname(self._session_path)) if self._session_path else Path(".")
@@ -1350,12 +1388,14 @@ class DynamicAnalysisPage(QScrollArea):
             return
 
         self._current_task_type, self._current_processing_file = self._processing_queue.pop(0)
-        row = self._trial_rows.get(self._current_processing_file)
+        self._failure_facts.pop(self._current_processing_file, None)
+        self._facts_at_start = (self._trial_facts(self._current_processing_file)
+                                if self._current_processing_file in self._trial_rows else ())
+        self._running_status[self._current_processing_file] = (
+            "LABELING" if self._current_task_type == "auto_event" else "PROCESSING")
+        self._refresh_trial_status(self._current_processing_file)
 
         if self._current_task_type == "auto_event":
-            if row:
-                row.set_status("LABELING")
-
             self._proc_title.setText(f"Auto-Labeling Gait Events: {self._current_processing_file}")
             self._proc_bar.setValue(10)
             self._proc_status.setText("Reading marker trajectories and detecting foot strikes / toe offs...")
@@ -1365,11 +1405,9 @@ class DynamicAnalysisPage(QScrollArea):
                 self._session_path,
                 self._current_processing_file,
                 condition="BF",
+                replace_existing=self._current_processing_file in self._replace_events,
             )
         else:  # dynamic
-            if row:
-                row.set_status("PROCESSING")
-
             self._proc_title.setText(f"Processing Dynamic Trial: {self._current_processing_file}")
             self._proc_bar.setValue(10)
             self._proc_status.setText("Reading session metadata and marker trajectories...")
@@ -1404,32 +1442,36 @@ class DynamicAnalysisPage(QScrollArea):
     def _on_trial_finished(self, status: ProcessingStatus) -> None:
         row = self._trial_rows.get(self._current_processing_file)
         session_dir = Path(os.path.dirname(self._session_path)) if self._session_path else Path(".")
+        self._running_status.pop(self._current_processing_file, None)
+        if status.step == "cancelled":  # cancelled by the user, not a failure
+            self._refresh_trial_statuses(reload_events=True)
+            return
 
         if self._current_task_type == "auto_event":
             ev_info = load_trial_events(session_dir, self._current_processing_file)
+            succeeded, text = self._describe_auto_label(status, ev_info)
             if row:
                 row.set_events_info(ev_info)
-                if status.step == "complete" or status.completed:
-                    if row._status != "COMPLETE":
-                        row.set_status("EVENTS LABELED")
+                if succeeded:
+                    self._refresh_trial_status(self._current_processing_file)
                 else:
-                    row.set_status("ERROR")
+                    self._mark_trial_failed(self._current_processing_file, text)
             self._update_events_summary_badge()
-            tot = ev_info.get("total_events", 0) if ev_info else 0
-            self._last_completion_message = f"Auto-Label completed ({tot} events)" if ev_info else "Auto-Label did not commit events"
+            self._add_auto_label_result(succeeded, text)
         else:  # dynamic
             from app.services.session_organizer import find_gcd_file
-            stem = Path(self._current_processing_file).stem
-            gcd_file = find_gcd_file(session_dir, stem)
+            gcd_file = find_gcd_file(session_dir, self._current_processing_file)
+            if row:
+                self._reload_trial_events(self._current_processing_file)
+                self._update_events_summary_badge()
             is_success = (status.step == "complete" or status.completed) and gcd_file is not None and gcd_file.is_file()
             if is_success:
-                if row:
-                    row.set_status("COMPLETE")
+                self._record_gcd_source(self._current_processing_file)
+                self._refresh_trial_status(self._current_processing_file)
                 self._processed_success_count += 1
                 logger.info("Dynamic processing finished for %s (GCD file created)", self._current_processing_file)
             else:
-                if row:
-                    row.set_status("ERROR")
+                self._mark_trial_failed(self._current_processing_file)
                 self._processed_error_count += 1
                 self._failed_trials.append(self._current_processing_file)
                 logger.error("Dynamic processing failed for %s", self._current_processing_file)
@@ -1440,10 +1482,48 @@ class DynamicAnalysisPage(QScrollArea):
         self.processing_changed.emit("queued" if self._processing_queue else "", "")
         self._schedule(400, self._process_next_in_queue)
 
+    def _describe_auto_label(self, status: ProcessingStatus, ev_info: dict | None) -> Tuple[bool, str]:
+        """Outcome of one auto-label job as (succeeded, message for the user)."""
+        name = self._current_processing_file
+        total = ev_info.get("total_events", 0) if ev_info else 0
+        if not (status.step == "complete" or status.completed):
+            lines = status.errors or [status.message]
+            reason = next((line for line in reversed(lines) if "FAILED: " in line), lines[-1]).split("FAILED: ")[-1]
+            kept = f" The {total} saved events were kept." if total and "kept" not in reason else ""
+            return False, f"Auto-Label failed for {name}: {reason.rstrip('. ')}.{kept}"
+        if not total:
+            return True, (f"Auto-Label found no gait events in {name} "
+                          "— check heel/toe/pelvis markers and force-plate data")
+        if self._facts_at_start and self._facts_at_start[2] == ev_info["meta"].get("event_revision"):
+            return True, f"{name}: the {total} saved events were kept, no new detection was run"
+        return True, f"{name}: fresh detection found {total} events. Push them to QTM to update its timeline."
+
+    def _add_auto_label_result(self, succeeded: bool, text: str) -> None:
+        self._auto_label_results.append((succeeded, text))
+        results = self._auto_label_results
+        if len(results) == 1:
+            self._last_completion_message = text
+            return
+        failures = [message for ok, message in results if not ok]
+        self._last_completion_message = "\n".join(
+            [f"Auto-Label finished for {len(results)} trials, {len(failures)} failed"] + failures[:5])
+
+    def _record_gcd_source(self, filename: str) -> None:
+        """Link a newly written GCD to the event revision its processing started from."""
+        if not self._facts_at_start:
+            return
+        revision, old_stamp = self._facts_at_start[2:]
+        stamp = self._trial_facts(filename)[3]
+        if revision and stamp and stamp != old_stamp:
+            try:
+                EventStore(self._get_session_dir()).record_gcd_source(filename, revision, stamp)
+            except Exception as error:
+                logger.warning("Could not record the events behind the GCD of %s: %s", filename, error)
+
     def _on_trial_error(self, err_msg: str) -> None:
-        row = self._trial_rows.get(self._current_processing_file)
-        if row:
-            row.set_status("ERROR")
+        self._mark_trial_failed(self._current_processing_file, err_msg)
+        if self._current_task_type == "auto_event":
+            self._add_auto_label_result(False, f"Auto-Label failed for {self._current_processing_file}: {err_msg}")
         if self._current_task_type == "dynamic":
             self._processed_error_count += 1
             if self._current_processing_file not in self._failed_trials:
@@ -1455,6 +1535,8 @@ class DynamicAnalysisPage(QScrollArea):
     def _on_cancel_processing(self) -> None:
         self._service.cancel()
         self._processing_queue.clear()
+        self._running_status.clear()
+        self._refresh_trial_statuses(reload_events=True)
         self.processing_changed.emit("", "")
         self._proc_panel.setVisible(False)
         self._process_btn.setEnabled(True)

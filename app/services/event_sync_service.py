@@ -1,8 +1,9 @@
-"""Exact-measurement event observation and one-shot outbox delivery."""
+"""Explicit QTM event transfer: user-requested import (sync) and push, never in the background."""
 import json
 import os
 from pathlib import Path
 import sys
+from typing import NamedTuple, Optional
 
 from app.services.event_store import EventStore, EventRevisionConflict, measurement_path, paths_match
 from app.services.qtm_event_protocol import event_signature
@@ -101,103 +102,119 @@ def synchronize_pending(session, trial, remote, port=50052):
             store.status(db, record, "Events Saved", str(error))
 
 
-def observe_session_events(session, trials, port=50052, force=False, progress=None):
-    from app.services.event_service import load_trial_events
+class QtmUnavailable(RuntimeError):
+    """QTM cannot supply the requested trial; the message is written for the user."""
+
+
+class SyncResult(NamedTuple):
+    status: str  # updated, unchanged, kept, unavailable or failed
+    message: str
+    trial: Optional[str] = None  # the session trial open in QTM
+    previous_count: int = 0
+    info: Optional[dict] = None  # the app's event state after the sync
+
+
+def _describe_rpc_error(error):
+    code = getattr(error, "code", None)
+    if callable(code) and getattr(code(), "name", "") in {"UNAVAILABLE", "DEADLINE_EXCEEDED"}:
+        return "QTM is not reachable. Open QTM with this project so that its event bridge is running, then try again."
+    text = str(error).removeprefix("RPC Error executing command: ")
+    if "No measurement is open" in text:
+        return "No measurement is open in QTM. Open the trial in QTM, then try again."
+    return text
+
+
+def read_open_trial(session, trials, port=50052):
+    """Return (trial, snapshot) for the one listed trial that is open in QTM. Never writes anything."""
     try:
         remote = event_rpc("GetEventSnapshot", port=port)
     except Exception as error:
-        _pending_notice(session, trials, str(error))
-        return False, str(error), None, [], None
+        raise QtmUnavailable(_describe_rpc_error(error)) from error
     matches = [trial for trial in trials if paths_match(measurement_path(session, trial), remote["measurement_path"])]
     if len(matches) != 1:
-        active_name = Path(remote["measurement_path"]).name
-        msg = f"Active QTM measurement '{active_name}' does not match this trial"
-        _pending_notice(session, trials, msg)
-        return False, msg, None, [], None
-    trial = matches[0]
-    info = load_trial_events(session, trial)
-    if info is None:
-        if not remote.get("events"):
-            return False, "No events on QTM timeline", trial, [], None
-        # Auto-fetch existing QTM events into app when trial has 0 events!
-        from app.services.event_service import save_trial_events
-        meta = {name: remote[name] for name in ("frame_rate", "recording_start_frame", "initial_frame_offset",
-                                                 "frame_convention", "total_frames") if name in remote}
-        info = save_trial_events(session, trial, remote["events"], meta=meta, provenance="qtm_auto_sync", enqueue=False)
-        return True, "Events Saved", trial, remote["events"], info
+        active = Path(remote["measurement_path"])
+        wanted = f"'{trials[0]}'" if len(trials) == 1 else "a trial of this session"
+        raise QtmUnavailable(f"QTM has '{active.name}' open (session '{active.parent.name}'), not {wanted}. "
+                             "Open the matching trial in QTM, then try again.")
+    return matches[0], remote
+
+
+def sync_qtm_events_to_session(session_dir, trial_filenames, port=50052, confirm_empty=None):
+    """Import the events of the matching open QTM trial, including deletions. Only call on user request.
+
+    QTM itself is never modified. ``confirm_empty(trial, saved_count)`` is asked
+    before an empty QTM timeline removes every saved event.
+    """
+    from app.services.event_service import load_trial_events, save_trial_events
+    try:
+        trial, remote = read_open_trial(session_dir, trial_filenames, port)
+    except QtmUnavailable as error:
+        return SyncResult("unavailable", str(error))
+    info = load_trial_events(session_dir, trial)
+    saved = info["events"] if info else []
+    current = event_signature(remote["events"])
+    meta = dict(info["meta"]) if info else {}
+    if current == event_signature(saved) and not meta.get("migration_conflicts"):
+        if info:
+            _mark_matching(session_dir, trial, current)
+            info = load_trial_events(session_dir, trial)
+        return SyncResult("unchanged", f"The app already matches QTM ({len(saved)} events).", trial, len(saved), info)
+    if not current and saved and confirm_empty and not confirm_empty(trial, len(saved)):
+        return SyncResult("kept", f"The {len(saved)} saved events were kept.", trial, len(saved), info)
+    meta.pop("migration_conflicts", None)
+    meta.update({name: remote[name] for name in ("frame_rate", "recording_start_frame", "initial_frame_offset",
+                                                 "frame_convention", "total_frames") if name in remote})
+    try:
+        save_trial_events(session_dir, trial, remote["events"], meta=meta, provenance="qtm_sync", enqueue=False,
+                          expected_revision=meta.get("event_revision", 0))
+        _mark_matching(session_dir, trial, current)
+    except Exception as error:
+        return SyncResult("failed", f"The events read from QTM could not be saved: {error}", trial, len(saved),
+                          load_trial_events(session_dir, trial))
+    return SyncResult("updated", f"Imported {len(current)} events from QTM (previously {len(saved)}).",
+                      trial, len(saved), load_trial_events(session_dir, trial))
+
+
+def _mark_matching(session, trial, signature):
+    """Remember the QTM timeline the saved revision matches: the baseline for a later explicit push."""
     store = EventStore(session)
-    before = store.read(trial)
-    needs_auto_fetch = False
-    if before["job"] and before["job"]["state"] == "pending" and not force:
-        if progress:
-            progress(trial)
-        synchronize_pending(session, trial, remote, port)
-    else:
-        with store.transaction() as db:
-            record = store.read(trial, db)
-            current = event_signature(remote["events"])
-            desired = event_signature(record["payload"]["events"])
-            failed = record["job"] and record["job"]["state"] == "failed"
-            expected = json.loads(record["job"]["expected_remote"]) if failed and record["job"]["expected_remote"] else []
-            if failed and current == expected:
-                pass  # Keep the failed job and its diagnostic, without an automatic retry.
-            elif failed and current == desired:
-                db.execute("UPDATE event_sync_outbox SET state='timeline' WHERE trial_id=? AND revision=?",
-                           (record["id"], record["revision"]))
-                db.execute("UPDATE trials SET remote_signature=? WHERE id=?", (json.dumps(desired), record["id"]))
-                store.status(db, record, "Events Saved")
-            elif current != desired:
-                # Rule: When there are NO events in QTM, NEVER fetch or erase app data.
-                if not current and desired:
-                    pass
-                else:
-                    # QTM has events and they differ from app: auto-fetch into app!
-                    needs_auto_fetch = True
-            else:
-                signature = json.dumps(current)
-                if record["remote_signature"] != signature:
-                    db.execute("UPDATE trials SET remote_signature=? WHERE id=?", (signature, record["id"]))
-
-    if needs_auto_fetch:
-        from app.services.event_service import save_trial_events
-        old_meta = dict(before["payload"]["meta"])
-        old_meta.update({name: remote[name] for name in ("frame_rate", "recording_start_frame", "initial_frame_offset",
-                                                         "frame_convention", "total_frames") if name in remote})
-        save_trial_events(session, trial, remote["events"], meta=old_meta, provenance="qtm_auto_sync", enqueue=False)
-
-    info = load_trial_events(session, trial)
-    return True, info["meta"]["event_sync_status"], trial, remote["events"], info
-
-
-def _pending_notice(session, trials, message):
-    store = EventStore(session)
-    if not store.path.is_file():
-        return
     with store.transaction() as db:
-        for trial in trials:
-            record = store.read(trial, db)
-            if record and record["job"] and record["job"]["state"] == "pending":
-                store.status(db, record, "Events Saved", message)
+        record = store.read(trial, db)
+        db.execute("UPDATE trials SET remote_signature=? WHERE id=?", (json.dumps(signature), record["id"]))
+        if record["job"] and record["job"]["state"] != "synced":
+            db.execute("UPDATE event_sync_outbox SET state='timeline',diagnostic='' WHERE trial_id=? AND revision=?",
+                       (record["id"], record["revision"]))
+            store.status(db, record, "Events Saved")
+
+
+def _pending_notice(session, trial, message):
+    store = EventStore(session)
+    with store.transaction() as db:
+        record = store.read(trial, db)
+        if record and record["job"] and record["job"]["state"] == "pending":
+            store.status(db, record, "Events Saved", message)
 
 
 def push_saved_events(session, trial, port=50052):
+    """Write the saved revision to QTM. Only call on user request."""
     from app.services.event_service import load_trial_events
     info = load_trial_events(session, trial)
     if info is None:
         return False, "No committed events exist for this trial"
-    store = EventStore(session)
-    record = store.read(trial)
     if info["meta"].get("event_sync_status") == "QTM Conflict":
         return False, "QTM Event Conflict — review the differences before choosing a version"
-    store.retry(trial, record["revision"])
-    _, message, matched, _, updated = observe_session_events(session, [trial], port)
-    ok = bool(updated and updated["meta"]["event_sync_status"] in {"QTM Synced", "Save in QTM Required"})
-    if ok and matched:
+    try:
+        _, remote = read_open_trial(session, [trial], port)
+    except QtmUnavailable as error:
+        _pending_notice(session, trial, str(error))
+        return False, str(error)
+    store = EventStore(session)
+    store.retry(trial, store.read(trial)["revision"])
+    synchronize_pending(session, trial, remote, port)
+    record = store.read(trial)
+    if record["sync_status"] in {"QTM Synced", "Save in QTM Required"}:
         return True, f"✓ Events updated in QTM for '{trial}'"
-    refreshed = store.read(trial)
-    diag = (refreshed["job"]["diagnostic"] if refreshed and refreshed.get("job") and refreshed["job"].get("diagnostic")
-            else (refreshed["sync_error"] if refreshed and refreshed.get("sync_error") else message))
-    return False, diag if matched else f"QTM does not have '{trial}' open ({message})"
+    return False, (record["job"] or {}).get("diagnostic") or record["sync_error"] or record["sync_status"]
 
 
 def resolve_event_conflict(session, trial, choice, revision, remote, port=50052):
@@ -235,33 +252,3 @@ def resolve_event_conflict(session, trial, choice, revision, remote, port=50052)
         raise ValueError("Choose the local or QTM version explicitly")
     return load_trial_events(session, trial)
 
-
-# Only the UI uses the worker; detection and SQLite persistence stay usable headlessly.
-def start_event_observation(session, trials, callback, progress=None):
-    from PySide6.QtCore import QObject, QRunnable, QThreadPool, Signal
-
-    class Signals(QObject):
-        finished = Signal(object)
-        progress = Signal(str)
-
-    class Worker(QRunnable):
-        def __init__(self):
-            super().__init__()
-            self.signals = Signals()
-
-        def run(self):
-            try:
-                result = observe_session_events(session, trials, progress=self.signals.progress.emit)
-            except Exception as error:
-                result = (False, str(error), None, [], None)
-            try:
-                self.signals.finished.emit(result)
-            except RuntimeError:
-                pass
-
-    worker = Worker()
-    worker.signals.finished.connect(callback)
-    if progress:
-        worker.signals.progress.connect(progress)
-    QThreadPool.globalInstance().start(worker)
-    return worker

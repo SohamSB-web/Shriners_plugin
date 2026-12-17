@@ -5,7 +5,7 @@ Modern Selectable Trial Row Widget for Shriners Gait Analysis.
 Provides a clean, scientific row representation for gait trials:
 - ID badge (e.g. L1, R2, Dynamic 1)
 - Trial title & frame count metadata
-- Status indicator pill (READY, SELECTED, PROCESSING, PROCESSED)
+- Status indicator pill (PENDING, EVENTS LABELED, COMPLETE, REVIEW REQUIRED, PROCESSING, FAILED)
 - Selection arrow
 - Interactive hover and selected states matching app design tokens.
 """
@@ -42,7 +42,6 @@ from app.ui.theme.design_tokens import (
     LIGHT_PALETTE,
     COLOR_PRIMARY,
     COLOR_ACCENT,
-    COLOR_MOTION,
     COLOR_NORMAL,
     COLOR_WARNING,
     COLOR_CRITICAL,
@@ -76,7 +75,7 @@ class TrialRowWidget(QFrame):
         trial_id: str = "",
         name: str = "",
         metadata: str = "",
-        status: str = "READY",
+        status: str = "PENDING",
         selected: bool = False,
         strike: str = "",
         parent: QWidget | None = None,
@@ -250,14 +249,13 @@ class TrialRowWidget(QFrame):
     def set_selected(self, selected: bool) -> None:
         if self._selected != selected:
             self._selected = selected
-            if selected and self._status == "READY":
-                self.set_status("SELECTED")
-            elif not selected and self._status == "SELECTED":
-                self.set_status("READY")
             self._update_appearance()
             self.toggled.emit(self._selected)
 
-    def set_status(self, status: str) -> None:
+    def set_status(self, status: str, hint: str = "") -> None:
+        self._status_pill.setToolTip(hint)
+        if self._status == status.upper():
+            return
         self._status = status.upper()
         self._status_pill.setText(self._status)
         self._update_appearance()
@@ -281,8 +279,8 @@ class TrialRowWidget(QFrame):
         self._update_appearance()
 
     def _on_events_btn_clicked(self) -> None:
-        if self._events_info and (self._events_info.get("total_events", 0) > 0
-                                 or self._events_info.get("meta", {}).get("event_revision")):
+        # Same condition as the button text: "N Events" opens them, "Auto-Label" runs detection.
+        if self._events_info and self._events_info.get("total_events", 0) > 0:
             self.view_events_clicked.emit(self.filename)
         else:
             self.auto_label_clicked.emit(self.filename)
@@ -291,7 +289,7 @@ class TrialRowWidget(QFrame):
         from PySide6.QtWidgets import QMenu
         menu = QMenu(self)
         action_manual = menu.addAction("✎ View / Edit Events (Chronology)...")
-        action_pull = menu.addAction("⬇ Sync / Pull Events from QTM Timeline")
+        action_pull = menu.addAction("⬇ Sync from QTM")
         action_push = menu.addAction("⇄ Push Events to QTM Timeline Now")
         action_auto = menu.addAction(create_tinted_icon("auto_event.svg", "#0F766E", 14), "Run Automated Event Labeling")
         action = menu.exec(self._events_btn.mapToGlobal(pos))
@@ -362,18 +360,15 @@ class TrialRowWidget(QFrame):
                 pill_bg = "#052E16"
                 pill_fg = "#4ADE80"
             elif self._status in ("EVENTS LABELED", "EVENTS_LABELED"):
-                pill_bg = "#134E4A"
-                pill_fg = "#2DD4BF"
+                pill_bg = "#451A03"
+                pill_fg = "#FDE68A"
             elif self._status in ("PROCESSING", "LABELING"):
-                pill_bg = "#083344"
-                pill_fg = "#22D3EE"
-            elif self._status == "SELECTED":
-                pill_bg = "#0F766E"
-                pill_fg = "#FFFFFF"
-            elif self._status == "ERROR":
+                pill_bg = "#172554"
+                pill_fg = "#60A5FA"
+            elif self._status in ("FAILED", "REVIEW REQUIRED"):
                 pill_bg = "#450A0A"
                 pill_fg = "#F87171"
-            else:  # READY
+            else:  # PENDING
                 pill_bg = "#1E293B"
                 pill_fg = "#94A3B8"
 
@@ -446,18 +441,15 @@ class TrialRowWidget(QFrame):
                 pill_bg = "#F0FDF4"
                 pill_fg = COLOR_NORMAL
             elif self._status in ("EVENTS LABELED", "EVENTS_LABELED"):
-                pill_bg = "#F0FDFA"
-                pill_fg = COLOR_PRIMARY
+                pill_bg = "#FFFBEB"
+                pill_fg = "#B45309"
             elif self._status in ("PROCESSING", "LABELING"):
-                pill_bg = "#ECFEFF"
-                pill_fg = COLOR_MOTION
-            elif self._status == "SELECTED":
-                pill_bg = "#F0FDFA"
-                pill_fg = COLOR_PRIMARY
-            elif self._status == "ERROR":
+                pill_bg = "#EFF6FF"
+                pill_fg = "#2563EB"
+            elif self._status in ("FAILED", "REVIEW REQUIRED"):
                 pill_bg = "#FEF2F2"
                 pill_fg = COLOR_CRITICAL
-            else:  # READY
+            else:  # PENDING
                 pill_bg = COLOR_BACKGROUND
                 pill_fg = COLOR_MUTED
 
@@ -500,7 +492,7 @@ class TrialRowWidget(QFrame):
         self._arrow.setStyleSheet(f"color: {arrow_color}; background: transparent;")
         self._status_pill.setStyleSheet(
             f"background-color: {pill_bg}; color: {pill_fg}; "
-            f"border-radius: 13px; padding: 2px 10px; border: none; font-weight: 500;"
+            f"border-radius: 13px; padding: 2px 3px; border: none; font-weight: 500;"
         )
         if self._events_info and self._events_info.get("meta", {}).get("event_revision"):
             meta = self._events_info["meta"]

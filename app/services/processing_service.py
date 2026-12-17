@@ -256,11 +256,20 @@ class GaitProcessingService(QObject):
             interactive=interactive_fp,
         )
 
-    def run_auto_event_labeling(self, session_xml_path: str, filename: str, condition: str = "BF") -> None:
-        """Run auto event labeling in a background thread."""
+    def run_auto_event_labeling(self, session_xml_path: str, filename: str, condition: str = "BF",
+                                replace_existing: bool = False) -> None:
+        """Run auto event labeling in a background thread.
+
+        Trials whose saved revision is empty (never labeled, or all events
+        removed) are always detected. ``replace_existing`` additionally lets an
+        explicit per-trial re-run replace a revision that still holds events.
+        """
+        extra_args = ["-t", condition]
+        if replace_existing:
+            extra_args.append("--replace-existing")
         self._run_script(
             "auto_event_trigger.py", session_xml_path, filename,
-            extra_args=["-t", condition],
+            extra_args=extra_args,
         )
 
     def cancel(self) -> None:

@@ -1,5 +1,6 @@
 """Session-local transactional event revisions and explicitly authorized QTM jobs."""
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -112,6 +113,9 @@ class EventStore:
                     expected_remote TEXT, diagnostic TEXT NOT NULL DEFAULT '',
                     PRIMARY KEY(trial_id, revision),
                     FOREIGN KEY(trial_id, revision) REFERENCES event_revisions(trial_id, revision));
+                CREATE TABLE IF NOT EXISTS gcd_sources (
+                    trial_id TEXT PRIMARY KEY REFERENCES trials(id), revision INTEGER NOT NULL,
+                    gcd_mtime_ns INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS event_audit_log (
                     id INTEGER PRIMARY KEY, trial_id TEXT REFERENCES trials(id), revision INTEGER,
                     action TEXT NOT NULL, detail TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
@@ -174,7 +178,7 @@ class EventStore:
                 if not event.get("label") or int(frame) != float(frame) or int(frame) < 1:
                     raise ValueError("Events require a label and a whole absolute QTM timeline frame")
             data["meta"].update(event_revision=revision, intentional_deletion=deleted, provenance=provenance)
-            db.execute("INSERT INTO event_revisions VALUES(?,?,?,?,?,CURRENT_TIMESTAMP)",
+            db.execute("INSERT INTO event_revisions VALUES(?,?,?,?,?,strftime('%Y-%m-%d %H:%M:%f','now'))",
                        (key, revision, json.dumps(data, allow_nan=False), provenance, int(deleted)))
             db.execute("DELETE FROM trial_events WHERE trial_id=?", (key,))
             db.executemany("INSERT INTO trial_events VALUES(?,?,?)",
@@ -188,6 +192,37 @@ class EventStore:
             db.execute("INSERT INTO event_audit_log(trial_id,revision,action,detail) VALUES(?,?,?,?)",
                        (key, revision, provenance, json.dumps({"event_count": len(data["events"]), "intentional_deletion": deleted})))
             return self.read(trial, db)
+
+    def record_gcd_source(self, trial, revision, gcd_mtime_ns):
+        """Remember which event revision a newly generated GCD was computed from."""
+        with self.transaction() as db:
+            db.execute("INSERT OR REPLACE INTO gcd_sources(trial_id,revision,gcd_mtime_ns) VALUES(?,?,?)",
+                       (self.key(trial), revision, gcd_mtime_ns))
+
+    def events_behind_gcd(self, trial, gcd_mtime_ns):
+        """Events a GCD was generated from, or None if no saved revision can have produced it.
+
+        Uses the recorded revision when the file is the recorded one. Other GCD
+        files are dated: the last revision saved before the file was written, or
+        the events imported on first opening a session processed before that.
+        """
+        key = self.key(trial)
+        with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=10)) as db:
+            db.row_factory = sqlite3.Row
+            rows = db.execute("SELECT * FROM event_revisions WHERE trial_id=? ORDER BY revision", (key,)).fetchall()
+            recorded = None
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='gcd_sources'").fetchone():
+                recorded = db.execute("SELECT revision FROM gcd_sources WHERE trial_id=? AND gcd_mtime_ns=?",
+                                      (key, gcd_mtime_ns)).fetchone()
+        if recorded:
+            source = next((row for row in rows if row["revision"] == recorded["revision"]), None)
+        else:
+            written = gcd_mtime_ns / 1e9
+            source = next((row for row in reversed(rows) if datetime.fromisoformat(row["created_at"]).replace(
+                tzinfo=timezone.utc).timestamp() <= written), None)
+            if source is None and rows and rows[0]["provenance"].startswith("legacy"):
+                source = rows[0]
+        return json.loads(source["payload"])["events"] if source else None
 
     def status(self, db, record, status, error="", remote=None):
         remote_json = json.dumps(remote) if remote is not None else None

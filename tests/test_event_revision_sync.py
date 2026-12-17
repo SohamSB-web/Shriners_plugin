@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import sqlite3
 import sys
+import time
 from types import SimpleNamespace
 from concurrent.futures import ThreadPoolExecutor
 
@@ -70,60 +71,151 @@ def detect(state, frame=431):
                                  provenance="auto_label")
 
 
-def test_detection_on_5_while_20_open_then_restore_once(remote):
-    twenty = remote.active
-    remote.timelines[twenty] = [{"id": 8, "label": "LOFF", "time": 2.0}]
-    original = copy.deepcopy(remote.timelines[twenty])
-    detector_calls = 0
-    detector_calls += 1
+FIVE, TWENTY = "Dynamic 5.qtm", "Dynamic 20.qtm"
+
+
+def open_in_qtm(state, name=FIVE, timeline=None):
+    state.active = measurement_path(state.session, name)
+    if timeline is not None:
+        state.timelines[state.active] = timeline
+
+
+def qtm_events(*items):
+    return [{"id": i, "label": label, "time": frame_to_time(frame, 120)} for i, (label, frame) in enumerate(items)]
+
+
+def test_push_targets_only_the_matching_trial_and_never_duplicates(remote):
+    other = qtm_events(("LOFF", 241))
+    open_in_qtm(remote, TWENTY, copy.deepcopy(other))
     info = detect(remote)
-    assert info["total_events"] == 2 and info["meta"]["event_sync_status"] == "Pending QTM Sync"
+    assert info["total_events"] == 2 and info["events"][0]["relative_frame"] == 130
+    ok, message = sync.push_saved_events(remote.session, FIVE)
+    assert not ok and "dynamic 20.qtm" in message and remote.inserts == 0
+    open_in_qtm(remote)
     for _ in range(3):
-        sync.observe_session_events(remote.session, ["Dynamic 5.qtm", "Dynamic 20.qtm"])
-    assert remote.timelines[twenty] == original and remote.inserts == 0
-    remote.active = measurement_path(remote.session, "Dynamic 5.qtm")
-    for _ in range(5):
-        sync.observe_session_events(remote.session, ["Dynamic 5.qtm", "Dynamic 20.qtm"])
-    saved = svc.load_trial_events(remote.session, "Dynamic 5.qtm")
-    assert saved["meta"]["event_sync_status"] == "Save in QTM Required"
+        assert sync.push_saved_events(remote.session, FIVE)[0]
     assert remote.calls.count("ApplyEventRevision") == 1 and remote.inserts == 2
-    assert detector_calls == 1 and remote.timelines[twenty] == original
-    assert saved["events"][0]["frame"] == 431 and saved["events"][0]["relative_frame"] == 130
+    assert remote.timelines[measurement_path(remote.session, TWENTY)] == other
+    saved = svc.load_trial_events(remote.session, FIVE)
+    assert saved["meta"]["event_sync_status"] == "Save in QTM Required"
     assert saved["events"][0]["custom"] == {"keep": True}
-    assert saved["events"][0]["time"] == frame_to_time(431, 120)
     assert all(p.read_bytes() == b"untouched native recording" for p in remote.session.glob("*.qtm"))
 
 
-def test_empty_read_never_erases_committed_events_or_projections(remote):
+def test_sync_imports_additions_and_deletions_without_writing_to_qtm(remote):
     detect(remote)
-    remote.active = measurement_path(remote.session, "Dynamic 5.qtm")
-    sync.observe_session_events(remote.session, ["Dynamic 5.qtm"])
-    before = (remote.session / "Events/auto_event_Dynamic 5_results.json").read_bytes()
-    remote.timelines[remote.active] = []
-    for _ in range(4):
-        sync.observe_session_events(remote.session, ["Dynamic 5.qtm"])
-    info = svc.load_trial_events(remote.session, "Dynamic 5.qtm")
-    assert info["total_events"] == 2
-    assert (remote.session / "Events/auto_event_Dynamic 5_results.json").read_bytes() == before
-    assert remote.calls.count("ApplyEventRevision") == 1
+    trials = [FIVE, TWENTY]
+    open_in_qtm(remote, timeline=qtm_events(("RSTRIKE", 431)))
+    result = sync.sync_qtm_events_to_session(remote.session, trials)
+    assert (result.status, result.trial, result.previous_count, result.info["total_events"]) == ("updated", FIVE, 2, 1)
+    assert result.info["meta"]["provenance"] == "qtm_sync"
+    assert EventStore(remote.session).read(FIVE)["job"] is None
+    projected = json.loads((remote.session / "Events/auto_event_Dynamic 5_results.json").read_text())
+    assert len(projected["events"]) == 1
+    remote.timelines[remote.active] = qtm_events(("RSTRIKE", 431), ("LOFF", 440), ("ROFF", 470))
+    assert sync.sync_qtm_events_to_session(remote.session, trials).info["total_events"] == 3
+    again = sync.sync_qtm_events_to_session(remote.session, trials)
+    assert again.status == "unchanged" and again.info["meta"]["event_revision"] == 3
+    assert set(remote.calls) == {"GetEventSnapshot"} and remote.inserts == 0
+    assert svc.load_trial_events(remote.session, TWENTY) is None
 
 
-def test_explicit_deletion_then_new_detection_restores_latest_revision(remote):
-    info = detect(remote)
-    remote.active = measurement_path(remote.session, "Dynamic 5.qtm")
-    sync.observe_session_events(remote.session, ["Dynamic 5.qtm"])
-    deleted = svc.save_trial_events(remote.session, "Dynamic 5.qtm", [], info["meta"], expected_revision=1)
-    assert deleted["meta"]["intentional_deletion"] and deleted["meta"]["event_revision"] == 2
-    sync.observe_session_events(remote.session, ["Dynamic 5.qtm"])
-    assert remote.timelines[remote.active] == []
-    remote.active = measurement_path(remote.session, "Dynamic 20.qtm")
-    info = detect(remote, 500)
-    assert info["meta"]["event_revision"] == 3
-    sync.observe_session_events(remote.session, ["Dynamic 5.qtm"])
-    remote.active = measurement_path(remote.session, "Dynamic 5.qtm")
-    sync.observe_session_events(remote.session, ["Dynamic 5.qtm"])
-    assert svc.load_trial_events(remote.session, "Dynamic 5.qtm")["events"][0]["frame"] == 500
+def test_sync_imports_into_an_unlabeled_trial(remote):
+    open_in_qtm(remote, timeline=[])
+    assert sync.sync_qtm_events_to_session(remote.session, [FIVE]).status == "unchanged"
+    assert svc.load_trial_events(remote.session, FIVE) is None
+    remote.timelines[remote.active] = qtm_events(("RSTRIKE", 431))
+    result = sync.sync_qtm_events_to_session(remote.session, [FIVE])
+    assert result.status == "updated" and result.info["events"][0]["relative_frame"] == 130
+
+
+@pytest.mark.parametrize("confirmed", [False, True])
+def test_empty_qtm_timeline_removes_events_only_when_confirmed(remote, confirmed):
+    detect(remote)
+    open_in_qtm(remote, timeline=[])
+    asked = []
+    result = sync.sync_qtm_events_to_session(remote.session, [FIVE],
+                                             confirm_empty=lambda *a: asked.append(a) or confirmed)
+    assert asked == [(FIVE, 2)]
+    saved = svc.load_trial_events(remote.session, FIVE)
+    assert result.status == ("updated" if confirmed else "kept")
+    assert saved["total_events"] == (0 if confirmed else 2)
+    assert saved["meta"]["intentional_deletion"] is confirmed
+
+
+def test_sync_failures_keep_local_events_and_explain(remote, tmp_path, monkeypatch):
+    detect(remote)
+    before = EventStore(remote.session).read(FIVE)
+    other = tmp_path / "PatientB" / "Session"
+    other.mkdir(parents=True)
+    for active, expected in ((measurement_path(remote.session, TWENTY), "dynamic 20.qtm"),
+                             (measurement_path(other, FIVE), "session 'session'"),
+                             ("", "No measurement is open")):
+        remote.active = active
+        remote.timelines.setdefault(active, [])
+        result = sync.sync_qtm_events_to_session(remote.session, [FIVE])
+        assert result.status == "unavailable" and expected in result.message
+
+    class Unreachable(Exception):
+        def code(self):
+            return SimpleNamespace(name="UNAVAILABLE")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sync, "event_rpc", lambda *a, **k: (_ for _ in ()).throw(Unreachable("socket detail")))
+        result = sync.sync_qtm_events_to_session(remote.session, [FIVE])
+        assert result.status == "unavailable" and "not reachable" in result.message
+        assert "socket" not in result.message
+    open_in_qtm(remote, timeline=qtm_events(("LOFF", 440)))
+    with monkeypatch.context() as patch:
+        patch.setattr(svc, "save_trial_events", lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")))
+        result = sync.sync_qtm_events_to_session(remote.session, [FIVE])
+        assert result.status == "failed" and "disk full" in result.message
+    after = EventStore(remote.session).read(FIVE)
+    assert after["revision"] == before["revision"] and after["payload"] == before["payload"]
+
+
+def test_new_detection_after_sync_pushes_without_a_false_conflict(remote):
+    detect(remote)
+    open_in_qtm(remote, timeline=qtm_events(("RSTRIKE", 431)))
+    sync.sync_qtm_events_to_session(remote.session, [FIVE])
+    detect(remote)
+    assert sync.push_saved_events(remote.session, FIVE)[0]
     assert len(remote.timelines[remote.active]) == 2
+    # A QTM edit made after the last sync must be reviewed, not overwritten.
+    remote.timelines[remote.active] = qtm_events(("LOFF", 440))
+    detect(remote, 500)
+    assert not sync.push_saved_events(remote.session, FIVE)[0]
+    assert svc.load_trial_events(remote.session, FIVE)["meta"]["event_sync_status"] == "QTM Conflict"
+    assert remote.timelines[remote.active] == qtm_events(("LOFF", 440))
+
+
+def test_gcd_is_compared_with_the_revision_it_was_generated_from(remote):
+    store = EventStore(remote.session)
+    now = lambda offset=0: int((time.time() + offset) * 1e9)
+    assert not svc.gcd_is_outdated(remote.session, FIVE, now())  # no saved events to compare with
+    detect(remote)
+    assert svc.gcd_is_outdated(remote.session, FIVE, now(-60))  # GCD predates the only, non-imported revision
+    time.sleep(0.01)
+    generated = now()
+    assert not svc.gcd_is_outdated(remote.session, FIVE, generated)
+    time.sleep(0.01)
+    detect(remote, 500)
+    assert svc.gcd_is_outdated(remote.session, FIVE, generated)
+    late = now(60)  # written after revision 2, but its processing had started from revision 1
+    assert not svc.gcd_is_outdated(remote.session, FIVE, late)
+    store.record_gcd_source(FIVE, 1, late)
+    assert svc.gcd_is_outdated(remote.session, FIVE, late)
+    detect(remote)  # the same events as revision 1 again
+    assert not svc.gcd_is_outdated(remote.session, FIVE, late)
+    assert not svc.gcd_is_outdated(remote.session, FIVE, generated)
+
+
+def test_events_imported_from_an_already_processed_session_match_its_gcd(remote):
+    svc.save_trial_events(remote.session, FIVE, events(), {"frame_rate": 120}, provenance="legacy_import", enqueue=False)
+    old = int((time.time() - 86400) * 1e9)
+    assert not svc.gcd_is_outdated(remote.session, FIVE, old)
+    detect(remote, 500)
+    assert svc.gcd_is_outdated(remote.session, FIVE, old)
 
 
 @pytest.mark.parametrize("choice", ["local", "qtm"])
@@ -131,7 +223,7 @@ def test_conflicting_edits_require_explicit_choice(remote, choice):
     detect(remote)
     remote.active = measurement_path(remote.session, "Dynamic 5.qtm")
     remote.timelines[remote.active] = [{"id": 4, "label": "LSTRIKE", "time": 4.0}]
-    sync.observe_session_events(remote.session, ["Dynamic 5.qtm"])
+    sync.push_saved_events(remote.session, FIVE)
     assert remote.inserts == 0
     record = EventStore(remote.session).read("Dynamic 5.qtm")
     assert record["job"]["state"] == "conflict"
@@ -155,12 +247,12 @@ def test_cross_patient_and_prefix_names_cannot_receive_events(remote, tmp_path):
     for name in ("Dynamic 1.qtm", "Dynamic 10.qtm", "Dynamic 2.qtm", "Dynamic 20.qtm"):
         remote.active = measurement_path(remote.session, name)
         remote.timelines.setdefault(remote.active, [])
-        sync.observe_session_events(remote.session, ["Dynamic 5.qtm"])
+        assert not sync.push_saved_events(remote.session, FIVE)[0]
     other = tmp_path / "PatientB" / "Session"
     other.mkdir(parents=True)
     remote.active = measurement_path(other, "Dynamic 5.qtm")
     remote.timelines[remote.active] = []
-    sync.observe_session_events(remote.session, ["Dynamic 5.qtm"])
+    assert not sync.push_saved_events(remote.session, FIVE)[0]
     assert remote.inserts == 0
     with pytest.raises(RuntimeError, match="mismatch"):
         remote.rpc("ApplyEventRevision", {"measurement_path": measurement_path(remote.session, "Dynamic 5.qtm"),
@@ -172,21 +264,21 @@ def test_crash_after_apply_recovers_without_duplicate_events(remote):
     remote.active = measurement_path(remote.session, "Dynamic 5.qtm")
     remote.crash = True
     with pytest.raises(KeyboardInterrupt):
-        sync.observe_session_events(remote.session, ["Dynamic 5.qtm"])
+        sync.push_saved_events(remote.session, FIVE)
     assert EventStore(remote.session).read("Dynamic 5.qtm")["job"]["state"] == "pending"
     assert remote.inserts == 2
     remote.crash = False
-    sync.observe_session_events(remote.session, ["Dynamic 5.qtm"])
+    assert sync.push_saved_events(remote.session, FIVE)[0]
     assert remote.inserts == 2
     assert EventStore(remote.session).read("Dynamic 5.qtm")["job"]["state"] == "timeline"
 
 
-def test_failed_sync_has_diagnostics_without_infinite_retries(remote):
+def test_failed_push_reports_why_and_is_not_retried_on_its_own(remote):
     detect(remote)
     remote.active = measurement_path(remote.session, "Dynamic 5.qtm")
     remote.fail = True
-    for _ in range(8):
-        sync.observe_session_events(remote.session, ["Dynamic 5.qtm"])
+    ok, message = sync.push_saved_events(remote.session, FIVE)
+    assert not ok and "disconnect" in message
     record = EventStore(remote.session).read("Dynamic 5.qtm")
     assert remote.calls.count("ApplyEventRevision") == 1
     assert record["job"]["state"] == "failed" and "disconnect" in record["job"]["diagnostic"]
@@ -250,7 +342,7 @@ def test_bridge_preserves_non_gait_events_and_rechecks_remote_state(remote):
     detect(remote)
     remote.active = measurement_path(remote.session, "Dynamic 5.qtm")
     remote.timelines[remote.active] = [{"id": 30, "label": "Operator Note", "time": 2.0}]
-    sync.observe_session_events(remote.session, ["Dynamic 5.qtm"])
+    sync.push_saved_events(remote.session, FIVE)
     assert any(e["label"] == "Operator Note" for e in remote.timelines[remote.active])
     with pytest.raises(RuntimeError, match="Conflict"):
         remote.rpc("ApplyEventRevision", {"measurement_path": remote.active, "expected_events": [], "events": events()})
@@ -260,15 +352,15 @@ def test_persistent_status_requires_explicit_verification(remote):
     detect(remote)
     remote.active = measurement_path(remote.session, "Dynamic 5.qtm")
     remote.persist = True  # Mocked capability only; production bridge reports False.
-    sync.observe_session_events(remote.session, ["Dynamic 5.qtm"])
+    sync.push_saved_events(remote.session, FIVE)
     assert svc.load_trial_events(remote.session, "Dynamic 5.qtm")["meta"]["event_sync_status"] == "QTM Synced"
 
 
-def test_qt_rows_restore_without_a_second_autolabel_and_keep_zero_revision(remote, monkeypatch):
-    from PySide6.QtWidgets import QApplication
-    from PySide6.QtTest import QTest
+def test_page_imports_qtm_edits_only_when_sync_is_clicked(remote, monkeypatch):
+    from PySide6.QtWidgets import QApplication, QMessageBox
     from app.ui.pages.dynamic_analysis_page import DynamicAnalysisPage
     from app.models.data_models import ProcessingStatus
+    from PySide6.QtCore import Qt
     app = QApplication.instance() or QApplication([])
     xml = remote.session / "session.xml"
     xml.write_text("<Session/>")
@@ -280,8 +372,9 @@ def test_qt_rows_restore_without_a_second_autolabel_and_keep_zero_revision(remot
     from PySide6.QtCore import QThreadPool
     QThreadPool.globalInstance().waitForDone(2000)
     app.processEvents()
-    page._qtm_sync_timer.stop()
-    calls = []
+    calls, shown = [], []
+    for kind in ("information", "warning"):
+        monkeypatch.setattr(QMessageBox, kind, lambda parent, title, text, *a: shown.append(text))
 
     def detector(*args, **kwargs):
         calls.append(args[1])
@@ -294,22 +387,28 @@ def test_qt_rows_restore_without_a_second_autolabel_and_keep_zero_revision(remot
         page._on_single_trial_auto_label("Dynamic 5.qtm")
         row = page._trial_rows["Dynamic 5.qtm"]
         assert "2 Events" in row._events_btn.text()
-        remote.active = measurement_path(remote.session, "Dynamic 5.qtm")
-        page._poll_qtm_events_sync()
-        for _ in range(500):
-            app.processEvents()
-            if not page._is_syncing_events:
-                break
-            QTest.qWait(5)
-        assert not page._is_syncing_events
-        assert "2 Events" in row._events_btn.text()
-        assert calls == ["Dynamic 5.qtm"] and remote.inserts == 2
-        info = svc.save_trial_events(remote.session, "Dynamic 5.qtm", [], row._events_info["meta"])
-        row.set_events_info(info)
-        generation = page._analysis_generation
-        page.clear_session()
-        page._on_event_sync_observed(generation, (True, "old", "Dynamic 5.qtm", events(), info))
-        assert page._trial_rows == {} and page._session_path == ""
+        assert calls == [FIVE] and remote.calls == []  # labeling never contacts QTM
+        open_in_qtm(remote, timeline=qtm_events(("RSTRIKE", 431)))
+        page.show()
+        page.hide()
+        page.show()
+        page.load_session(str(xml))  # reopened
+        page._on_application_state_changed(Qt.ApplicationActive)
+        app.processEvents()
+        assert "2 Events" in row._events_btn.text() and remote.calls == []
+        (remote.session / "Dynamic 5.GCD").write_text("from two events")
+        page._refresh_trial_statuses()
+        assert row._status == "COMPLETE"
+        page._sync_qtm_btn.click()
+        assert "1 Events" in row._events_btn.text() and "Imported 1 events" in shown[-1]
+        assert row._status == "REVIEW REQUIRED" and "Events changed" in row._status_pill.toolTip()
+        open_in_qtm(remote, TWENTY)
+        page._on_single_trial_pull_from_qtm(FIVE)
+        assert "dynamic 20.qtm" in shown[-1] and "1 Events" in row._events_btn.text()
+        page._running_status[FIVE] = "PROCESSING"
+        count = len(remote.calls)
+        page._sync_qtm_btn.click()
+        assert len(remote.calls) == count and "Wait for" in shown[-1]
     finally:
         page.clear_session()
         page.deleteLater()
@@ -360,36 +459,3 @@ def test_detection_empty_and_stale_edits_cannot_replace_committed_events(remote)
         svc.save_trial_events(remote.session, "Dynamic 5.qtm", events(600), info["meta"], expected_revision=0)
     assert EventStore(remote.session).read("Dynamic 5.qtm")["revision"] == 1
 
-
-def test_auto_fetch_live_qtm_changes_when_events_exist(remote):
-    detect(remote)
-    remote.active = measurement_path(remote.session, "Dynamic 5.qtm")
-    sync.observe_session_events(remote.session, ["Dynamic 5.qtm"])
-    # Doctor edits events in QTM to 3 events
-    remote.timelines[remote.active] = [
-        {"id": 1, "label": "RSTRIKE", "time": 2.0},
-        {"id": 2, "label": "ROFF", "time": 2.5},
-        {"id": 3, "label": "LSTRIKE", "time": 3.0},
-    ]
-    # Background poll observes QTM
-    updated, message, trial, evts, info = sync.observe_session_events(remote.session, ["Dynamic 5.qtm"])
-    assert updated is True
-    # The app must have auto-fetched the 3 events from QTM!
-    saved = svc.load_trial_events(remote.session, "Dynamic 5.qtm")
-    assert saved["total_events"] == 3
-    assert len(saved["events"]) == 3
-    assert saved["meta"]["provenance"] == "qtm_auto_sync"
-
-
-def test_zero_qtm_events_never_fetches_or_erases(remote):
-    detect(remote)
-    remote.active = measurement_path(remote.session, "Dynamic 5.qtm")
-    sync.observe_session_events(remote.session, ["Dynamic 5.qtm"])
-    # QTM timeline has 0 events
-    remote.timelines[remote.active] = []
-    # Background poll observes QTM
-    sync.observe_session_events(remote.session, ["Dynamic 5.qtm"])
-    # App's saved events must be completely preserved!
-    saved = svc.load_trial_events(remote.session, "Dynamic 5.qtm")
-    assert saved["total_events"] == 2
-    assert len(saved["events"]) == 2

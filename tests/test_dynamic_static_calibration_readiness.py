@@ -1,11 +1,14 @@
 """Dynamic calibration detection in disposable sessions; no QTM/clinical jobs."""
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from PySide6.QtWidgets import QMessageBox
+from PySide6.QtCore import QThreadPool
+from PySide6.QtWidgets import QApplication, QMessageBox
 
 from app.models.data_models import ProcessingStatus
+from app.services.event_service import save_trial_events
 from app.ui.pages.dynamic_analysis_page import DynamicAnalysisPage
 from test_local_calibration_workflow import app, sessions, window, choose
 from test_calibration_subfolder_validation import directory_link
@@ -113,7 +116,11 @@ def test_patient_switch_requires_current_calibration_and_allows_processing(windo
                          ids=['root-success', 'gcd-subfolder-success', 'missing-gcd', 'failed-status'])
 def test_trial_completion_checks_gcd_and_schedules_next(window, sessions, monkeypatch, location, completed, success):
     dynamic = window._dynamic_page
+    save_trial_events(sessions[1].parent, 'Dynamic 1.qtm', [{'frame': 100, 'label': 'RSTRIKE'}], {'frame_rate': 100})
     dynamic.load_session(str(sessions[1]))
+    QThreadPool.globalInstance().waitForDone(5000)
+    QApplication.processEvents()
+    assert 'Dynamic 1.qtm' in dynamic._trial_rows
     root_gcd = sessions[1].parent / 'Dynamic 1.GCD'
     if location == 'GCD':
         folder = sessions[1].parent / 'GCD'
@@ -121,13 +128,15 @@ def test_trial_completion_checks_gcd_and_schedules_next(window, sessions, monkey
         root_gcd.rename(folder / root_gcd.name)
     elif location is None:
         root_gcd.unlink()  # Disposable fixture only.
+    if location is not None:  # a successful run writes the GCD after the events were saved
+        os.utime(folder / root_gcd.name if location else root_gcd)
     dynamic._current_processing_file = 'Dynamic 1.qtm'
     dynamic._current_task_type = 'dynamic'
     scheduled = []
     monkeypatch.setattr(dynamic, '_schedule', lambda delay, callback: scheduled.append((delay, callback)))
     finished_slot = dynamic._processing_slots[2][1]
     finished_slot(ProcessingStatus(step='complete' if completed else 'error', completed=completed))
-    assert dynamic._trial_rows['Dynamic 1.qtm']._status == ('COMPLETE' if success else 'ERROR')
+    assert dynamic._trial_rows['Dynamic 1.qtm']._status == ('COMPLETE' if success else 'FAILED')
     assert dynamic._processed_success_count == int(success)
     assert dynamic._processed_error_count == int(not success)
     assert dynamic._failed_trials == ([] if success else ['Dynamic 1.qtm'])

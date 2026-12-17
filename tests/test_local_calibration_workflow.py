@@ -262,7 +262,6 @@ class QuietQTMMonitor(QWidget):
 def window(app, sessions, monkeypatch):
     import app.ui.main_window as main
     monkeypatch.setattr(main, 'QTMMonitorPage', QuietQTMMonitor)
-    monkeypatch.setattr('app.ui.pages.dynamic_analysis_page.sync_qtm_events_to_session', lambda **kw: (False, '', None, [], None))
     widget = main.MainWindow(AppSettings(patients_data_location=str(sessions[0].parents[2])))
     yield widget
     widget._static_page.close()
@@ -333,7 +332,6 @@ def test_patient_and_session_switches_clear_both_pages_keep_disk_and_same_select
     assert dynamic._session_path == '' and dynamic._trial_rows == {}
     assert dynamic._processing_queue == [] and dynamic._force_plate_configs == {}
     assert dynamic._completion_label.text() == ''
-    assert not dynamic._qtm_sync_timer.isActive()
     assert dynamic._fs_watcher.files() == dynamic._fs_watcher.directories() == []
     assert saved.read_bytes() == before
     assert (sessions[0].parent / 'Dynamic 1.GCD').read_bytes().endswith(b'A')
@@ -350,7 +348,6 @@ def test_patient_and_session_switches_clear_both_pages_keep_disk_and_same_select
 
 def test_old_dynamic_timers_and_watcher_paths_cannot_repopulate_new_session(app, sessions, monkeypatch):
     widget = DynamicAnalysisPage()
-    monkeypatch.setattr('app.ui.pages.dynamic_analysis_page.sync_qtm_events_to_session', lambda **kw: (False, '', None, [], None))
     widget.load_session(str(sessions[0]))
     old_slot = widget._processing_slots[2][1]
     calls = []

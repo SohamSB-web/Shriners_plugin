@@ -20,7 +20,6 @@ class OfflineMonitor(QWidget):
 def window(monkeypatch):
     app = QApplication.instance() or QApplication([])
     monkeypatch.setattr("app.ui.main_window.QTMMonitorPage", OfflineMonitor)
-    monkeypatch.setattr("app.services.event_sync_service.start_event_observation", lambda *a: None)
     monkeypatch.setattr("app.ui.pages.dynamic_analysis_page.load_trial_events", lambda *a: None)
     widget = MainWindow(AppSettings())
     yield widget

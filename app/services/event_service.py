@@ -352,9 +352,20 @@ def save_trial_events(
     if expected_revision is None and meta.get("event_revision") is not None:
         expected_revision = int(meta["event_revision"])
     stored = store.commit(trial_filename, data, provenance, enqueue=enqueue, expected_revision=expected_revision,
-                          deleted=not clean_events and provenance in {"manual_edit", "manual_delete", "qtm_accepted"})
+                          deleted=not clean_events and provenance in {"manual_edit", "manual_delete", "qtm_accepted", "qtm_sync"})
     project_trial_events(s_dir, trial_filename, stored["revision"])
     return load_trial_events(s_dir, trial_filename)
+
+
+def gcd_is_outdated(session_dir, trial_filename, gcd_mtime_ns) -> bool:
+    """True when the trial's saved events differ from the events its GCD was generated from."""
+    from app.services.qtm_event_protocol import event_signature
+    store = EventStore(session_dir)
+    record = store.read(trial_filename)
+    if record is None:
+        return False  # nothing saved to compare with
+    source = store.events_behind_gcd(trial_filename, gcd_mtime_ns)
+    return source is None or event_signature(source) != event_signature(record["payload"]["events"])
 
 
 def project_trial_events(session_dir, trial_filename, revision):
@@ -652,10 +663,3 @@ def fetch_events_from_qtm(port=50052, trial_filename=None, default_frame_rate=No
             pass
         return False, str(error), None, [], {}
 
-
-def sync_qtm_events_to_session(session_dir, trial_filenames=None, port=50052, force=False):
-    """Observe safely; only explicitly authorized outbox revisions may write to QTM."""
-    from app.services.event_sync_service import observe_session_events
-    folder = Path(session_dir)
-    trials = trial_filenames or [p.name for p in folder.glob("*.qtm")]
-    return observe_session_events(folder, trials, port, force)
