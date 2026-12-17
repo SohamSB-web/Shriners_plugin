@@ -141,8 +141,7 @@ class SettingsPage(QScrollArea):
             ("Display Settings:", "display_settings_location", "Path for display settings", "dir"),
             ("QTM-GRPC Location:", "qtm_grpc_location", "Path to QTM-GRPC directory containing gapi.py", "dir"),
             ("PDF Output:", "initial_path_for_pdf", "Default PDF output path", "dir"),
-            ("Norm GCD (Walk):", "norm_ave_gcd_filename", "Path to TD_Ave.GCD", "file"),
-            ("Norm GCD (Run):", "norm_run_ave_gcd_filename", "Path to TD_Run_Ave.GCD", "file"),
+            ("Norm GCD:", "norm_ave_gcd_filename", "Shared reference file (default TD_Ave.GCD)", "file"),
         ]:
             r = QHBoxLayout()
             lbl = QLabel(label)
@@ -242,12 +241,12 @@ class SettingsPage(QScrollArea):
             self._settings.initial_path_for_pdf = self._path_initial_path_for_pdf.text().strip()
         if hasattr(self, "_path_norm_ave_gcd_filename"):
             self._settings.norm_ave_gcd_filename = self._path_norm_ave_gcd_filename.text().strip()
-        if hasattr(self, "_path_norm_run_ave_gcd_filename"):
-            self._settings.norm_run_ave_gcd_filename = self._path_norm_run_ave_gcd_filename.text().strip()
 
         # Persist to FilePathSettings.py
         from app.services.settings_service import SettingsService
-        SettingsService().save_app_settings(self._settings)
+        if not SettingsService().save_app_settings(self._settings):
+            self._notification.show_message("Could not save settings. Please try again.", "error")
+            return
 
         self.settings_saved.emit(self._settings)
         self._notification.show_message("Settings saved successfully", "success")

@@ -117,7 +117,6 @@ class AppSettings:
     gdi_features_filename: str = ""
     initial_path_for_pdf: str = ""
     norm_ave_gcd_filename: str = ""
-    norm_run_ave_gcd_filename: str = ""
     use_greenville_folder_structure: bool = False
     mr_or_ave: str = "MR"
     emg_min_on: float = 0.5

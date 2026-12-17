@@ -15,10 +15,8 @@ DisplaySettingsFileLocation = str(MAC_DIR / "DisplaySettingsLocation")
 GDIFeaturesFileName = str(MAC_DIR / "mmc1-Shriners.xls")
 # Initial Path for where Pdf can be stored.
 InitialPathForPdf = 'C:/Custom/PDF/Output'
-# Path for walking norm GCD
+# Single normative GCD used for all activities
 NormAveGCDFileName = str(MAC_DIR / "TD_Ave.GCD")
-# Path for running norm GCD
-NormRunAveGCDFileName = str(MAC_DIR / "TD_Run_Ave.GCD")
 # Path for QTM-GRPC directory
 QtmGrpcLocation = str(PROJECT_ROOT / "QTM-GRPC")
 # Flag for whether to use Greenville Folder Structure for storing Pdfs

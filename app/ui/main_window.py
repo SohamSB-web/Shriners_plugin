@@ -816,4 +816,5 @@ class MainWindow(QMainWindow):
             self._patients.set_patients_data_root(settings.patients_data_location)
         if hasattr(self, "_static_page"):
             self._static_page.set_data_root(settings.patients_data_location)
+        self._presentation_page.refresh_norm_reference(settings)
         self._status_label.setText("Settings saved")

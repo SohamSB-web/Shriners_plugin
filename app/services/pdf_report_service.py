@@ -171,7 +171,7 @@ class CasePresentationPdfService:
 
         # 2. Resolve / Load Normative Data
         if norm_data is None:
-            # Walking norm unless the session is a run; never the other activity's norm.
+            # Use the same configured reference as Case Presentation.
             activity = (patient_info or {}).get("activity", "")
             ref = resolve_norm_reference(activity, settings_svc.load_app_settings())
             if ref.path:

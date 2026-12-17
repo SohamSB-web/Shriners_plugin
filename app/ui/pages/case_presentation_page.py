@@ -329,6 +329,8 @@ class CasePresentationPage(QWidget):
         self._trial_data: Dict[str, GCDData] = {}
         self._norm_data: Optional[GCDData] = None
         self._norm_ref = None
+        self._norm_settings = None
+        self._norm_stamp = None
         self._foreign_trials: Dict[str, str] = {}
         self._active_trial_filter: Set[str] = {
             f"L{i}" for i in range(1, 11)
@@ -920,23 +922,42 @@ class CasePresentationPage(QWidget):
         self._refresh_plots(show_overlay=False)
 
     def _load_default_norm(self, activity: str = "") -> None:
-        """Load the normative GCD matching the session activity (walking unless it is a run).
-
-        The running norm is never substituted for a missing walking norm: its
-        toe-off (~37 %) and joint ranges do not describe walking.
-        """
-        ref = resolve_norm_reference(activity, self._settings_svc.load_app_settings())
-        if self._norm_ref is not None and ref.path == self._norm_ref.path and (self._norm_data or not ref.path):
+        """Cache the shared reference until its path or file contents change."""
+        settings = self._norm_settings or self._settings_svc.load_app_settings()
+        ref = resolve_norm_reference(activity, settings)
+        stamp = None
+        if ref.path:
+            try:
+                stat = ref.path.stat()
+                stamp = (stat.st_mtime_ns, stat.st_size)
+            except OSError:
+                pass
+        if (self._norm_ref is not None and ref.path == self._norm_ref.path
+                and stamp == self._norm_stamp and (self._norm_data or not ref.path)):
             self._norm_ref = ref
             return
         self._norm_ref = ref
+        self._norm_stamp = stamp
         self._norm_data = None
         if ref.path:
             try:
-                self._norm_data = self._gcd_svc.read_gcd(str(ref.path))
+                data = self._gcd_svc.read_gcd(str(ref.path))
+                if not data.variable_names:
+                    raise ValueError("The reference file contains no GCD variables.")
+                self._norm_data = data
                 logger.info("Loaded %s normative data: %s", ref.kind, ref.path)
             except Exception as e:
+                ref.notice = f"Could not load normative data from {ref.path}. Select a valid Norm GCD in Settings."
                 logger.warning("Could not load norm GCD %s: %s", ref.path, e)
+
+    def refresh_norm_reference(self, settings) -> None:
+        """Apply saved settings immediately, including overwrites at the same path."""
+        self._norm_settings = settings
+        self._norm_ref = None
+        self._load_default_norm(self._activity_type)
+        self._update_data_notice()
+        if self._trial_data:
+            self._refresh_plots(show_overlay=False)
 
     def _update_data_notice(self) -> None:
         notes = []
