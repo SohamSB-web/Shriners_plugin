@@ -50,7 +50,7 @@ from gapi import (
     GetForcePlate,
 )
 from pathlib import Path
-from Py3_Utils import SimModlOutput, ForcePlateGUI, disable_uncalibrated_foot_model
+from Py3_Utils import SimModlOutput, ForcePlateGUI, disable_uncalibrated_foot_model, require_recorded_plates
 from Py3_CreateGCD import CreateGCD_Main
 # import Vicon Nexus Subroutines
 
@@ -5160,6 +5160,8 @@ class Dynamic_Main:
             LeftForcePlate_DeviceID, RightForcePlate_DeviceID = ForcePlateGUI(
                 fields["FP"]
             ).run()
+
+        require_recorded_plates(SimForcePlate, LeftForcePlate_DeviceID, RightForcePlate_DeviceID)
 
         self.Models.rightPlate = RightForcePlate_DeviceID
         self.Models.leftPlate = LeftForcePlate_DeviceID

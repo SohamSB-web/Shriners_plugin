@@ -125,13 +125,14 @@ class ForcePlateConfigDialog(QDialog):
         """Extract force plate data from C3D file."""
         c3d_name = Path(self._trial_filename).stem + ".c3d"
         c3d_path = self._session_dir / c3d_name
+        # Plates belong to one recording: never show another trial's, or placeholder, forces.
+        self._no_plate_reason = (
+            f"{c3d_name} contains no force plate. Check that the plate's Calculate force box is ticked "
+            "under Project Options > Processing > Force data in QTM, then export the trial again."
+        )
         if not c3d_path.is_file():
-            # Try finding any dynamic c3d
-            c3d_files = list(self._session_dir.glob("Dynamic*.c3d"))
-            if c3d_files:
-                c3d_path = c3d_files[0]
-
-        if c3d_path.is_file():
+            self._no_plate_reason = f"{c3d_name} was not found. Export this trial to C3D from QTM first."
+        else:
             try:
                 # pyrefly: ignore [missing-import]
                 from ezc3d import c3d
@@ -148,19 +149,9 @@ class ForcePlateConfigDialog(QDialog):
                 logger.info("Loaded force plates for %s: %s", c3d_path.name, list(self._payload.keys()))
             except Exception as e:
                 logger.warning("Error reading C3D platforms from %s: %s", c3d_path, e)
-
-        # Fallback dummy plate if extraction was empty
+                self._no_plate_reason = f"The force plates in {c3d_name} could not be read: {e}"
         if not self._payload:
-            self._payload = {
-                "FP0": {
-                    "Force": {"X": [0.0], "Y": [0.0], "Z": [-850.0]},
-                    "Moment": {"X": [0.0], "Y": [0.0], "Z": [0.0]},
-                    "Center_of_Pressure": {"X": [254.0], "Y": [232.0], "Z": [0.0]},
-                    "Origin": [0.0, 0.0, 0.0],
-                    "WorldCenter": [254.0, 232.0, 0.0],
-                    "Offset": {"X": 254.0, "Y": 232.0, "Z": 0.0},
-                }
-            }
+            logger.warning("Force plates unavailable: %s", self._no_plate_reason)
 
     def _init_ui(self) -> None:
         layout = QVBoxLayout(self)
@@ -226,6 +217,13 @@ class ForcePlateConfigDialog(QDialog):
         for plate_id, pdata in self._payload.items():
             card = self._create_plate_card(plate_id, pdata)
             scroll_layout.addWidget(card)
+
+        if not self._payload:
+            empty = QLabel(self._no_plate_reason)
+            empty.setObjectName("noForcePlate")
+            empty.setWordWrap(True)
+            empty.setFont(QFont(FONT_FAMILY, FONT_SIZE_BODY))
+            scroll_layout.addWidget(empty)
 
         scroll_layout.addStretch()
         scroll.setWidget(scroll_content)
@@ -293,6 +291,8 @@ class ForcePlateConfigDialog(QDialog):
             )
         save_btn.clicked.connect(lambda: self._on_save(apply_to_all=False))
         btn_row.addWidget(save_btn)
+        for button in (apply_all_btn, save_btn):
+            button.setEnabled(bool(self._payload))
 
         layout.addLayout(btn_row)
 
