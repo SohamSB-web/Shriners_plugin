@@ -5,6 +5,7 @@ Tests for CollapsibleSectionCard and SettingsPage's collapsible File Paths secti
 
 import sys
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 from PySide6.QtWidgets import QApplication
 
@@ -58,7 +59,7 @@ class TestCollapsibleFilePaths(unittest.TestCase):
         self.assertIsInstance(page._paths_card, CollapsibleSectionCard)
         self.assertTrue(page._paths_card.is_collapsed(), "File paths should default to collapsed")
 
-        # Verify all 7 path edits exist and have proper values
+        # Verify the six paths include a single shared normative reference.
         expected_attrs = [
             "patients_data_location",
             "vicon_files_location",
@@ -66,7 +67,6 @@ class TestCollapsibleFilePaths(unittest.TestCase):
             "qtm_grpc_location",
             "initial_path_for_pdf",
             "norm_ave_gcd_filename",
-            "norm_run_ave_gcd_filename",
         ]
         for attr in expected_attrs:
             field_name = f"_path_{attr}"
@@ -76,7 +76,8 @@ class TestCollapsibleFilePaths(unittest.TestCase):
 
         # Verify saving while collapsed works perfectly
         page._path_initial_path_for_pdf.setText("C:/Custom/PDF/Output")
-        page._save()
+        with patch("app.services.settings_service.SettingsService.save_app_settings", return_value=True):
+            page._save()
         self.assertEqual(page._settings.initial_path_for_pdf, "C:/Custom/PDF/Output")
 
         # Verify expanding and collapsing UI

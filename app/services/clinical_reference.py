@@ -2,10 +2,8 @@
 """
 Clinical reference helpers shared by the Case Presentation page and the PDF export.
 
-* Which normative (typically-developing) GCD to compare a session against.
-  Walking trials must be compared with the *walking* norm (``TD_Ave.GCD``);
-  the running norm (``TD_Run_Ave.GCD``) has toe-off near 37 % of the cycle and
-  very different joint ranges, so it is never used silently for walking.
+* One user-selected normative GCD, shared by all activities.
+  The default is ``MAC_CasePresentation/TD_Ave.GCD``.
 * Whether a processed trial (GCD) was computed with the static calibration of
   the session it sits in. A GCD processed against another session's static
   calibration produces meaningless joint angles.
@@ -32,26 +30,21 @@ _MAC_DIR = Path(__file__).resolve().parent.parent.parent / "MAC_CasePresentation
 @dataclass
 class NormReference:
     path: Optional[Path]
-    kind: str  # "walking" | "running" | ""
+    kind: str  # "shared"
     notice: str = ""  # shown to the user when the expected norm is unavailable
 
     @property
     def label(self) -> str:
         if not self.path:
             return "No normative data"
-        return f"Norm: TD {self.kind} ({self.path.name})"
-
-
-def is_running_activity(activity: str | None) -> bool:
-    return "run" in (activity or "").lower()
+        return f"Norm: {self.path.name}"
 
 
 def resolve_norm_reference(activity: str | None = "", settings=None) -> NormReference:
-    """Pick the normative GCD for a session's activity.
+    """Resolve the single configured reference, regardless of session activity.
 
-    The paths come from Settings (``NormAveGCDFileName`` / ``NormRunAveGCDFileName``),
-    falling back to ``MAC_CasePresentation``. When the matching norm file is
-    missing, no norm is returned (instead of the other activity's norm).
+    Use TD_Ave.GCD only when no path is configured. A missing custom file
+    produces a notice instead of silently selecting a different reference.
     """
     if settings is None:
         try:
@@ -60,19 +53,19 @@ def resolve_norm_reference(activity: str | None = "", settings=None) -> NormRefe
         except Exception:  # pragma: no cover - settings are optional here
             settings = None
 
-    running = is_running_activity(activity)
-    kind = "running" if running else "walking"
-    configured = getattr(settings, "norm_run_ave_gcd_filename" if running else "norm_ave_gcd_filename", "") or ""
-    default = _MAC_DIR / ("TD_Run_Ave.GCD" if running else "TD_Ave.GCD")
-    for candidate in (configured, str(default)):
-        if candidate and Path(candidate).is_file():
-            return NormReference(Path(candidate), kind)
+    configured = getattr(settings, "norm_ave_gcd_filename", "") or ""
+    path = Path(configured.strip()) if configured.strip() else _MAC_DIR / "TD_Ave.GCD"
+    if not path.is_absolute():
+        path = _MAC_DIR / path
+    path = path.resolve()
+    if path.is_file():
+        return NormReference(path, "shared")
     notice = (
-        f"No {kind} normative data: {default.name} was not found. "
-        f"Set the {kind} norm GCD in Settings to show the normal range."
+        f"No normative data: {path} was not found. "
+        "Select the reference file under Norm GCD in Settings."
     )
     logger.warning(notice)
-    return NormReference(None, kind, notice)
+    return NormReference(None, "shared", notice)
 
 
 def norm_toe_off(norm_data) -> Optional[float]:

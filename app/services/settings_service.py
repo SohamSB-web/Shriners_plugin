@@ -83,9 +83,6 @@ class SettingsService:
                 norm = ns.get("NormAveGCDFileName", "")
                 settings.norm_ave_gcd_filename = str(norm) if norm else ""
 
-                norm_run = ns.get("NormRunAveGCDFileName", "")
-                settings.norm_run_ave_gcd_filename = str(norm_run) if norm_run else ""
-
                 qtm_grpc = ns.get("QtmGrpcLocation", "")
                 if qtm_grpc and str(qtm_grpc).strip():
                     settings.qtm_grpc_location = str(qtm_grpc).strip()
@@ -116,11 +113,8 @@ class SettingsService:
         if not settings.initial_path_for_pdf:
             settings.initial_path_for_pdf = str(_MAC_DIR / "MAC PATIENT RECORDS")
 
-        if not settings.norm_ave_gcd_filename or not os.path.isfile(settings.norm_ave_gcd_filename):
+        if not settings.norm_ave_gcd_filename:
             settings.norm_ave_gcd_filename = str(_MAC_DIR / "TD_Ave.GCD")
-
-        if not settings.norm_run_ave_gcd_filename or not os.path.isfile(settings.norm_run_ave_gcd_filename):
-            settings.norm_run_ave_gcd_filename = str(_MAC_DIR / "TD_Run_Ave.GCD")
 
         self._app_settings = settings
         return settings
@@ -234,11 +228,6 @@ class SettingsService:
             'str(MAC_DIR / "TD_Ave.GCD")',
             _MAC_DIR / "TD_Ave.GCD",
         )
-        norm_run_code = _repr_or_rel(
-            settings.norm_run_ave_gcd_filename,
-            'str(MAC_DIR / "TD_Run_Ave.GCD")',
-            _MAC_DIR / "TD_Run_Ave.GCD",
-        )
 
         try:
             content = f'''from pathlib import Path
@@ -258,10 +247,8 @@ DisplaySettingsFileLocation = {disp_code}
 GDIFeaturesFileName = {gdi_code}
 # Initial Path for where Pdf can be stored.
 InitialPathForPdf = {pdf_code}
-# Path for walking norm GCD
+# Single normative GCD used for all activities
 NormAveGCDFileName = {norm_code}
-# Path for running norm GCD
-NormRunAveGCDFileName = {norm_run_code}
 # Path for QTM-GRPC directory
 QtmGrpcLocation = {qtm_code}
 # Flag for whether to use Greenville Folder Structure for storing Pdfs

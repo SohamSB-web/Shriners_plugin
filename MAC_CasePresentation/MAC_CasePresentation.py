@@ -5340,14 +5340,9 @@ class GraphsDisplay_Page(tk.Frame):
             # Update Norm GCD for running data
             # print row, self.valueActivityType[row]
             global NormVariableNames, NormVariableData, NormVariableSD
-            if "Run" in self.valueActivityType[row]:
-                [NormVariableNames, NormVariableData, NormVariableSD] = ReadAveGCD(
-                    NormRunAveGCDFileName
-                )
-            else:
-                [NormVariableNames, NormVariableData, NormVariableSD] = ReadAveGCD(
-                    NormAveGCDFileName
-                )
+            [NormVariableNames, NormVariableData, NormVariableSD] = ReadAveGCD(
+                NormAveGCDFileName
+            )
 
             # Update EMG Bars for running data
             global EMGOnOffBarStart, EMGOnOffBarEnd
