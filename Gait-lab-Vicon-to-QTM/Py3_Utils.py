@@ -635,6 +635,19 @@ def ProcessForceplateData(reader):
     return payload
 
 
+def require_recorded_plates(plates, left, right):
+    """Reject a selected plate that the trial did not record, instead of failing later on a bare key."""
+    missing = [f"{plate} ({side})" for side, plate in (("left", left), ("right", right))
+               if plate != "0" and plate not in plates]
+    if missing:
+        recorded = ", ".join(sorted(plates)) or "none"
+        raise ValueError(
+            f"Force plate {' and '.join(missing)} is not in this trial's C3D (recorded plates: {recorded}). "
+            "FP0 is the first plate in the file. Check the plate assignment, and that the plate's "
+            "Calculate force box is ticked in QTM before exporting."
+        )
+
+
 # Example usage
 def main():
     # Sample payload data

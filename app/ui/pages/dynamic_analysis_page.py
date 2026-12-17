@@ -747,10 +747,13 @@ class DynamicAnalysisPage(QScrollArea):
 
             c_lower = strike.lower()
             fp_auto = t.get("_fp_auto")
+            # The note names the foot, not the plate: with several plates use the one that foot struck.
             if "right" in c_lower:
-                self._force_plate_configs[fname] = {"left_plate": "0", "right_plate": "FP0"}
+                plate = fp_auto.right_plate if fp_auto is not None and fp_auto.right_plate != "0" else "FP0"
+                self._force_plate_configs[fname] = {"left_plate": "0", "right_plate": plate}
             elif "left" in c_lower:
-                self._force_plate_configs[fname] = {"left_plate": "FP0", "right_plate": "0"}
+                plate = fp_auto.left_plate if fp_auto is not None and fp_auto.left_plate != "0" else "FP0"
+                self._force_plate_configs[fname] = {"left_plate": plate, "right_plate": "0"}
             elif "bad" in c_lower or "no" in c_lower:
                 self._force_plate_configs[fname] = {"left_plate": "0", "right_plate": "0"}
             elif fp_auto is not None and fp_auto.found:
@@ -1270,7 +1273,7 @@ class DynamicAnalysisPage(QScrollArea):
         dlg = ForcePlateConfigDialog(
             session_dir=session_dir,
             trial_filename=selected_file,
-            current_left=cur_cfg.get("left_plate", "FP0"),
+            current_left=cur_cfg.get("left_plate", "0"),
             current_right=cur_cfg.get("right_plate", "0"),
             parent=self,
             is_dark=getattr(self, "_is_dark", False),
@@ -1309,6 +1312,22 @@ class DynamicAnalysisPage(QScrollArea):
         self._fp_badge.setToolTip("\n".join(
             [f"{f}: note says otherwise, forces show {d}" for f, d in self._fp_mismatches.items()]
             or ["Plates come from the trial notes in QTM, or are detected from where the force lands."]))
+
+    def _force_plate_config_for(self, trial_file: str) -> dict:
+        """The trial's plate assignment. An unassigned trial gets no plate, never a guessed side."""
+        cfg = self._force_plate_configs.get(trial_file)
+        if cfg is not None:
+            return cfg
+        # The C3D may have been exported after the trial list was loaded.
+        session_dir = Path(self._session_path).parent if self._session_path else Path(".")
+        detected = detect_plate_sides(session_dir / f"{Path(trial_file).stem}.c3d")
+        if detected is not None and detected.found:
+            self._force_plate_configs[trial_file] = detected.as_config()
+            self._update_fp_badge()
+            return self._force_plate_configs[trial_file]
+        logger.warning("No force plate is assigned to %s: joint moments and powers will not be computed. "
+                       "Assign one under Adjust Force Plates if a foot landed cleanly on a plate.", trial_file)
+        return {"left_plate": "0", "right_plate": "0"}
 
     def _process_next_in_queue(self) -> None:
         if not self._processing_queue:
@@ -1374,8 +1393,8 @@ class DynamicAnalysisPage(QScrollArea):
             self._proc_bar.setValue(10)
             self._proc_status.setText("Reading session metadata and marker trajectories...")
 
-            fp_cfg = self._force_plate_configs.get(self._current_processing_file, {})
-            left_plate = fp_cfg.get("left_plate", "FP0")
+            fp_cfg = self._force_plate_config_for(self._current_processing_file)
+            left_plate = fp_cfg.get("left_plate", "0")
             right_plate = fp_cfg.get("right_plate", "0")
             interactive = self._opt_interactive_fp.isChecked()
 

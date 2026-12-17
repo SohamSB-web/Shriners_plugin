@@ -50,13 +50,16 @@ Measurements:
     AIM models: Dynamic.qam
 
 Analyses:
+  # Exports the ticked trials to C3D in the session folder. The script works on copies of
+  # the recordings, with any enabled but never configured analog force plate switched off.
+  # It drives QTM, so QTM must not wait for it.
   Shriner Static:
     Type: External program
     Program display name: Command Prompt
     Export session: Yes
-    Export measurements: c3d
-    Arguments: ['/C $TemplateDirectory$\run_python_example.bat']
-    
+    Do not wait for Application: Yes
+    Arguments: [/D, /C, '$TemplateDirectory$\prepare_optima_export.bat', '$WorkingDirectory$']
+
 
 Fields:
 
