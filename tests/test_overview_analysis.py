@@ -46,8 +46,10 @@ def test_static_completion_and_dynamic_handoff(window, tmp_path, monkeypatch):
     static, dynamic, dashboard = window._static_page, window._dynamic_page, window._dashboard
     static.set_session(str(xml))
     static._on_finished(ProcessingStatus(step="error"))
-    assert dashboard.session_card._value_label.text() == "—"
-    assert dashboard.trials_card._value_label.text() == "0"
+    # The chosen static session is shown at once, marked as not yet calibrated.
+    assert dashboard.session_card._value_label.text() == "Visit 1"
+    assert dashboard.session_card._subtext_label.text() == "Static calibration pending"
+    assert dashboard.trials_card._value_label.text() == "2"
 
     static._on_finished(ProcessingStatus(step="complete", completed=True))
     assert dashboard.session_card._value_label.text() == "Visit 1"
@@ -68,10 +70,13 @@ def test_static_completion_and_dynamic_handoff(window, tmp_path, monkeypatch):
     assert window._pages.currentWidget() is dynamic
 
     generation = dynamic._analysis_generation
-    static.set_session(str(session(tmp_path / "B" / "Visit 1")))
+    xml_b = session(tmp_path / "B" / "Visit 1")
+    static.set_session(str(xml_b))
     dynamic._on_session_loaded({"generation": generation, "error": "late result"})
-    assert dashboard.session_card._value_label.text() == "—"
-    assert dashboard.trials_card._value_label.text() == "0"
+    # The late result of session A must not replace the newly chosen session B.
+    assert dashboard.session_card.toolTip() == str(xml_b.parent.resolve())
+    assert dashboard.session_card._subtext_label.text() == "Static calibration pending"
+    assert dashboard.trials_card._value_label.text() == "2"
 
 
 @pytest.mark.parametrize("outcome", ["success", "error", "cancel"])

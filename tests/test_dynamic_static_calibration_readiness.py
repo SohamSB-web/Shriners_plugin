@@ -14,6 +14,15 @@ from test_calibration_subfolder_validation import directory_link
 VALID = '# Transformation Matrices\nself.valueEPelvisAnatRelTech = [[1,0,0],[0,1,0],[0,0,1]]\n'
 
 
+def wait_for_trials(dynamic):
+    """Dynamic Analysis loads trials on a worker thread; wait for the rows to arrive."""
+    from PySide6.QtCore import QThreadPool
+    from PySide6.QtWidgets import QApplication
+    assert QThreadPool.globalInstance().waitForDone(10000)
+    QApplication.processEvents()
+    assert not dynamic._loading_trials
+
+
 def readiness(xml):
     return DynamicAnalysisPage._is_static_calibration_ready(SimpleNamespace(_session_path=str(xml)))
 
@@ -85,10 +94,12 @@ def test_patient_switch_requires_current_calibration_and_allows_processing(windo
     choose(window, sessions[0])
     window._on_static_to_dynamic(str(sessions[0]), 'Static 3.qtm')
     dynamic = window._dynamic_page
+    wait_for_trials(dynamic)
     assert dynamic._is_static_calibration_ready() == (True, '')
     choose(window, sessions[1])
     assert dynamic._session_path == ''
     window._on_static_to_dynamic(str(sessions[1]), 'Static 3.qtm')
+    wait_for_trials(dynamic)
     assert Path(dynamic._session_path) == sessions[1]
     assert not dynamic._is_static_calibration_ready()[0]
     warnings = []
@@ -114,6 +125,7 @@ def test_patient_switch_requires_current_calibration_and_allows_processing(windo
 def test_trial_completion_checks_gcd_and_schedules_next(window, sessions, monkeypatch, location, completed, success):
     dynamic = window._dynamic_page
     dynamic.load_session(str(sessions[1]))
+    wait_for_trials(dynamic)
     root_gcd = sessions[1].parent / 'Dynamic 1.GCD'
     if location == 'GCD':
         folder = sessions[1].parent / 'GCD'

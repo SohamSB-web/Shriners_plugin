@@ -589,6 +589,14 @@ class DynamicAnalysisPage(QScrollArea):
             button.setEnabled(False)
 
 
+    def refresh_calibration_status(self) -> None:
+        """Re-check the session's static calibration, e.g. after Static Analysis finishes for it."""
+        if not self._session_path:
+            self._calib_status_label.setText("No static calibration loaded")
+            return
+        ready, _ = self._is_static_calibration_ready()
+        self._calib_status_label.setText("● Static Calibration Ready" if ready else "Static calibration required")
+
     def _get_session_dir(self) -> Path:
         if not self._session_path:
             return Path(".")
@@ -609,8 +617,7 @@ class DynamicAnalysisPage(QScrollArea):
         for button in (self._process_btn, self._auto_label_action_btn, self._auto_event_btn,
                        self._sync_qtm_btn, self._adj_fp_btn):
             button.setEnabled(True)
-        ready, _ = self._is_static_calibration_ready()
-        self._calib_status_label.setText("● Static Calibration Ready" if ready else "Static calibration required")
+        self.refresh_calibration_status()
         session_dir = self._get_session_dir()
 
         self.session_changed.emit(str(session_dir))

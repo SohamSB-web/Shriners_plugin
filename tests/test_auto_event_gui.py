@@ -51,6 +51,12 @@ CANDIDATE_DIRS = [
 SAMPLE_SESSION_DIR = next((d for d in CANDIDATE_DIRS if (d / "auto_event_Dynamic 1_results.json").is_file()), CANDIDATE_DIRS[0])
 SAMPLE_SESSION_XML = str(SAMPLE_SESSION_DIR / "session.xml")
 
+import pytest as _pytest
+if not Path(SAMPLE_SESSION_DIR).is_dir():
+    # The sample session these tests were written for is no longer in Data/. Do not point
+    # them at another real patient folder: some of them write events into its files.
+    _pytest.skip("Sample session missing: " + str(SAMPLE_SESSION_DIR), allow_module_level=True)
+
 
 def test_event_service_loading():
     """Verify load_trial_events parses auto_event results properly."""

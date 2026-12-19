@@ -41,6 +41,12 @@ SAMPLE_DIR = (
 )
 SAMPLE_SESSION_XML = str(SAMPLE_DIR / "session.xml")
 
+import pytest as _pytest
+if not Path(SAMPLE_DIR).is_dir():
+    # The sample session these tests were written for is no longer in Data/. Do not point
+    # them at another real patient folder: some of them write events into its files.
+    _pytest.skip("Sample session missing: " + str(SAMPLE_DIR), allow_module_level=True)
+
 
 def test_full_new_workflow():
     print("=" * 70)

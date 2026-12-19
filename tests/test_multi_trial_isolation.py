@@ -25,6 +25,12 @@ import auto_event_trigger as trigger
 
 SESSION_DIR = PROJECT_ROOT / "Shriners_Gait_Model_PAF_v1.0" / "Shriners_Gait_Model_PAF_v1.0" / "Data" / "Claudia_123-20260928T142041Z-1-001" / "Claudia_123" / "2026-10-01_2"
 
+import pytest as _pytest
+if not Path(SESSION_DIR).is_dir():
+    # The sample session these tests were written for is no longer in Data/. Do not point
+    # them at another real patient folder: some of them write events into its files.
+    _pytest.skip("Sample session missing: " + str(SESSION_DIR), allow_module_level=True)
+
 
 def test_direct_c3d_event_writing():
     """Verify write_events_to_c3d correctly updates the EVENT group of a dynamic C3D file."""

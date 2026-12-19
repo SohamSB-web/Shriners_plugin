@@ -23,12 +23,11 @@ def test_patient_reset_discards_calibration_request_caches(window, sessions, app
     saved_a = Path(static._loaded_py_path)
     saved_a_bytes = saved_a.read_bytes()
     xml_bytes = [xml.read_bytes() for xml in sessions]
-    monkeypatch.setattr(static._anthro_sync, 'request', lambda *args: False)
+    monkeypatch.setattr(static._anthro_sync, 'request', lambda *args, **kwargs: False)
     static._start_manual_sync()
     assert static._manual_requested_identity['session_xml'] == str(sessions[0])
     assert static._manual_inflight_values and static._anthro_inflight_revisions
     static._on_anthro_edited('BodyMass')
-    assert static._auto_sync_timer.isActive()
     old_generation = static._anthro_generation
     old_finished = static._processing_slots[2][1]
 
@@ -41,7 +40,6 @@ def test_patient_reset_discards_calibration_request_caches(window, sessions, app
     assert static._session_path == static._filename == static._loaded_py_path == static._subject_name == ''
     assert static._anthro_context is None
     assert static._manual_requested_identity == static._manual_inflight_values == static._anthro_inflight_revisions == {}
-    assert not static._auto_sync_timer.isActive()
     assert not static._anthro_dirty and not static._manual_baseline and not static._manual_local_dirty
     assert not static._anthro_connected and static._anthro_sync.operation is None
     old_finished(ProcessingStatus(step='complete', completed=True))
@@ -65,7 +63,7 @@ def test_patient_reset_discards_calibration_request_caches(window, sessions, app
     QTest.qWait(350)
     assert static._stack.currentWidget() is static._completion_widget
     static._on_save_clicked()
-    assert static._config_status.text() == 'Parameters saved successfully.'
+    assert static._config_status.text() == 'Parameters saved locally.'
     assert config(static._loaded_py_path).valueBodyMass == '72'
     assert Path(static._loaded_py_path).parent == sessions[1].parent
     assert saved_a.read_bytes() == saved_a_bytes

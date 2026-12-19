@@ -28,6 +28,18 @@ credentials/
 /Shriners_Gait_Model_PAF_v1.0/Shriners_Gait_Model_PAF_v1.0/_backup/
 /OCT22.zip
 
+# Raw clinical recordings and patient session files, wherever they appear
+*.qtm
+*.c3d
+*.qpr
+*.avi
+*.mp4
+*.GCD
+*.gcd
+**/session.xml
+# Nested project copies made inside a data folder
+/Shriners_Gait_Model_PAF_v1.0/**/OCT22/
+
 # Normative reference GCD exceptions (must be tracked in version control)
 !/MAC_CasePresentation/TD_Run_Ave.GCD
 !/MAC_CasePresentation/TD_Ave.GCD

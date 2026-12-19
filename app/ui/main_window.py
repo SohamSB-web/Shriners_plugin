@@ -472,6 +472,7 @@ class MainWindow(QMainWindow):
         # Dashboard navigation
         self._dashboard.navigate_to.connect(self._navigate_to)
         self._static_page.calibration_completed.connect(self._on_calibration_completed)
+        self._static_page.select_patient_requested.connect(lambda: self._navigate_to("patients"))
         self._dynamic_page.session_changed.connect(self._dashboard.update_session)
         self._dynamic_page.trials_loaded.connect(self._dashboard.update_trials)
         self._dynamic_page.processing_changed.connect(self._dashboard.update_processing_status)
@@ -579,10 +580,16 @@ class MainWindow(QMainWindow):
         if not session_xml:
             return
         self._calibrated_session = os.path.normcase(str(Path(session_xml).resolve()))
+        self._workflow_bar.mark_completed("static_analysis")
         self._patients.load_session(session_xml)
         self._patients.set_static_trial(self._static_page._filename)
         if self._dynamic_page._session_path:
-            return
+            if os.path.normcase(self._dynamic_page._session_path) == self._calibrated_session:
+                # Dynamic Analysis was opened before calibration finished: drop its stale status.
+                self._dynamic_page.refresh_calibration_status()
+                return
+            # Dynamic Analysis shows another session; the next visit opens this one.
+            self._dynamic_page.clear_session()
         directory = Path(session_xml).parent
         self._dashboard.update_session(str(directory), static_complete=True)
         # Dynamic Analysis has not loaded yet. Count filenames only.
@@ -625,7 +632,9 @@ class MainWindow(QMainWindow):
         self._dashboard.update_patient(self._patient_label(mrn))
         self._status_label.setText(f"Patient: {mrn}" if mrn else "No patient selected")
         if not mrn:
-            # Deselecting a patient must not cancel a running analysis.
+            # Deselecting a patient must not cancel a running analysis, but the Overview
+            # and header must stop naming the patient taken from the static session.
+            self._calibration_patient = ""
             self._dashboard.set_output_directory("")
 
     def _on_analysis_context_selected(self, patient: str, session_dir: str, session_xml: str | None = None) -> None:
@@ -659,6 +668,10 @@ class MainWindow(QMainWindow):
 
         if curr_static is not None and curr_static != xml:
             self._static_page.clear_session()
+        if xml is not None and xml.is_file() and curr_static != xml:
+            # A patient/session chosen in Patients & Sessions opens in Static Analysis.
+            # set_session re-enters here with the same identity, which returns early above.
+            self._static_page.set_session(str(xml))
 
     def _on_calibration_session_selected(self, session_xml: str) -> None:
         if not session_xml:
@@ -693,6 +706,12 @@ class MainWindow(QMainWindow):
         if not self._patients.has_selected_patient():
             self._header.set_patient(self._calibration_patient)
             self._dashboard.update_patient(self._calibration_patient)
+        if not self._dynamic_page._session_path:
+            self._dashboard.update_session(str(session_dir), stage="Static calibration pending")
+            try:
+                self._dashboard.update_trials(len(list_dynamic_trial_files(session_dir)))
+            except OSError:
+                self._dashboard.update_trials(-1)
 
     @Slot()
     def _on_proceed_from_patients(self) -> None:

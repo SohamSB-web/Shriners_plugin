@@ -67,7 +67,7 @@ class DashboardPage(QScrollArea):
         row1.setSpacing(SPACE_MD)
 
         self.patient_card = MetricCard(
-            title="Current Patient", value="No patient selected", subtext="Patients & Sessions",
+            title="Current Patient", value="No patient selected", subtext="Click to select a patient →",
             icon_name="patients.svg",
         )
         self.patient_card.clicked.connect(lambda: self.navigate_to.emit("patients"))
@@ -151,12 +151,12 @@ class DashboardPage(QScrollArea):
 
     def update_patient(self, mrn: str) -> None:
         self.patient_card.set_value(mrn or "No patient selected")
-        self.patient_card.set_subtext(f"MRN: {mrn}" if mrn else "Patients & Sessions")
+        self.patient_card.set_subtext(f"MRN: {mrn}" if mrn else "Click to select a patient →")
 
     @Slot(str)
-    def update_session(self, directory: str, *, static_complete: bool = False) -> None:
-        self._session_page = "static_analysis" if static_complete or not directory else "dynamic_analysis"
-        stage = "Static calibration complete" if static_complete else "Dynamic Analysis"
+    def update_session(self, directory: str, *, static_complete: bool = False, stage: str = "") -> None:
+        self._session_page = "static_analysis" if static_complete or stage or not directory else "dynamic_analysis"
+        stage = stage or ("Static calibration complete" if static_complete else "Dynamic Analysis")
         self.session_card.set_value(Path(directory).name if directory else "—")
         self.session_card.setToolTip(directory)
         self.session_card.set_subtext(stage if directory else "No session selected")

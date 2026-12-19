@@ -284,6 +284,7 @@ class StaticAnalysisPage(QScrollArea):
     proceed_to_dynamic = Signal(str, str)  # session_xml_path, static_filename
     session_selected = Signal(str)
     calibration_completed = Signal(str)  # session XML
+    select_patient_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
@@ -317,6 +318,8 @@ class StaticAnalysisPage(QScrollArea):
         pal = palette or (DARK_PALETTE if dark else LIGHT_PALETTE)
         if hasattr(self, "_browse_btn"):
             self._browse_btn.setIcon(create_tinted_icon("folder.svg", pal.text_secondary, 15))
+        if hasattr(self, "_select_patient_btn"):
+            self._select_patient_btn.setIcon(create_tinted_icon("patients.svg", pal.text_secondary, 15))
         self._update_data_root_display()
 
     def _init_ui(self) -> None:
@@ -341,7 +344,18 @@ class StaticAnalysisPage(QScrollArea):
         header_sub.setFont(QFont(FONT_FAMILY, FONT_SIZE_BODY))
         header_layout.addWidget(header_sub)
 
-        self._main_layout.addLayout(header_layout)
+        header_row = QHBoxLayout()
+        header_row.addLayout(header_layout, 1)
+        self._select_patient_btn = QPushButton("Select Patient…")
+        self._select_patient_btn.setObjectName("secondaryButton")
+        self._select_patient_btn.setIcon(create_tinted_icon("patients.svg", LIGHT_PALETTE.text_secondary, 15))
+        self._select_patient_btn.setIconSize(QSize(15, 15))
+        self._select_patient_btn.setCursor(Qt.PointingHandCursor)
+        self._select_patient_btn.setFont(QFont(FONT_FAMILY, FONT_SIZE_BODY, FONT_WEIGHT_MEDIUM))
+        self._select_patient_btn.setToolTip("Choose the patient and session in Patients & Sessions")
+        self._select_patient_btn.clicked.connect(self.select_patient_requested.emit)
+        header_row.addWidget(self._select_patient_btn, alignment=Qt.AlignTop)
+        self._main_layout.addLayout(header_row)
 
         # ── State Stack (Ready / Processing / Complete) ─────────────────────
         self._stack = _AutoResizingStackedWidget()
@@ -1007,7 +1021,7 @@ class StaticAnalysisPage(QScrollArea):
         hero_layout.addWidget(sep)
 
         msg_lbl = QLabel(
-            "Anatomical coordinate systems, joint centers (Hip, Knee, Ankle), and segment lengths have been calculated and saved to the session database.\nData is ready for Dynamic Walking Analysis."
+            "Anatomical coordinate systems, joint centers (Hip, Knee, Ankle) and tibial torsion have been calculated and saved to the session's static calibration file.\nData is ready for Dynamic Walking Analysis."
         )
         msg_lbl.setFont(QFont(FONT_FAMILY, FONT_SIZE_BODY))
         msg_lbl.setStyleSheet("color: #0F172A; line-height: 1.4;")
@@ -1053,7 +1067,46 @@ class StaticAnalysisPage(QScrollArea):
         p_layout.addLayout(grid)
         layout.addWidget(param_card)
 
-        # ── Card 3: Action Bar Card ────────────────────────────────────────
+        # ── Card 3: Calculated measurements read back from the saved Static_*.py ──
+        self._results_card = QFrame()
+        self._results_card.setObjectName("card")
+        r_layout = QVBoxLayout(self._results_card)
+        r_layout.setContentsMargins(SPACE_XL, SPACE_LG, SPACE_XL, SPACE_LG)
+        r_layout.setSpacing(SPACE_MD)
+
+        r_head = QHBoxLayout()
+        r_title = QLabel("CALCULATED MEASUREMENTS")
+        r_title.setFont(QFont(FONT_FAMILY, FONT_SIZE_SMALL, QFont.Bold))
+        r_title.setStyleSheet("color: #64748B; letter-spacing: 0.8px;")
+        r_head.addWidget(r_title)
+        r_head.addStretch()
+        self._copy_results_btn = QPushButton("Copy table")
+        self._copy_results_btn.setObjectName("secondaryButton")
+        self._copy_results_btn.setCursor(Qt.PointingHandCursor)
+        self._copy_results_btn.setToolTip("Copy all measurements as tab-separated text (pastes into Excel)")
+        self._copy_results_btn.clicked.connect(self._copy_static_results)
+        r_head.addWidget(self._copy_results_btn)
+        r_layout.addLayout(r_head)
+
+        self._results_source_lbl = QLabel("")
+        self._results_source_lbl.setObjectName("captionLabel")
+        self._results_source_lbl.setWordWrap(True)
+        self._results_source_lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        r_layout.addWidget(self._results_source_lbl)
+
+        self._results_grid_host = QWidget()
+        self._results_grid = QGridLayout(self._results_grid_host)
+        self._results_grid.setContentsMargins(0, 0, 0, 0)
+        self._results_grid.setHorizontalSpacing(SPACE_LG)
+        self._results_grid.setVerticalSpacing(6)
+        self._results_grid.setColumnStretch(0, 3)
+        self._results_grid.setColumnStretch(1, 2)
+        self._results_grid.setColumnStretch(2, 2)
+        r_layout.addWidget(self._results_grid_host)
+        self._static_results = None
+        layout.addWidget(self._results_card)
+
+        # ── Card 4: Action Bar Card ────────────────────────────────────────
         act_card = QFrame()
         act_card.setObjectName("card")
         act_layout = QHBoxLayout(act_card)
@@ -1242,6 +1295,7 @@ class StaticAnalysisPage(QScrollArea):
         for name in ("_comp_subtitle", "_comp_trial_lbl", "_comp_patient_lbl", "_comp_activity_lbl",
                      "_comp_frame_lbl", "_comp_hjc_lbl", "_comp_coord_lbl"):
             getattr(self, name).clear()
+        self._populate_static_results()
         self._stack.setCurrentWidget(self._config_widget)
         self._set_calibration_enabled(False)
         self._anthro_status("Select a patient and session in Patients & Sessions to begin.")
@@ -2194,6 +2248,8 @@ class StaticAnalysisPage(QScrollArea):
             self._anthro_status("A QTM operation is still running. Please wait.")
             return
         if self._save_static_parameters() is not None:
+            # Confirm the local save now; QTM sync feedback (if any) replaces this message.
+            self._anthro_status("Parameters saved locally.")
             self._sync_fields_to_xml_and_qtm({name: self._sync_value(name) for name in self._sync_fields})
 
     # ═══════════════════════════════════════════════════════════════════
@@ -2295,6 +2351,74 @@ class StaticAnalysisPage(QScrollArea):
 
         self._comp_hjc_lbl.setText(self._hip_combo.currentText())
         self._comp_coord_lbl.setText(self._coord_combo.currentText())
+        self._populate_static_results()
+
+    def _populate_static_results(self) -> None:
+        """Show the measurements the engine saved for this session's static calibration."""
+        from app.services.static_results import load_static_results
+
+        while self._results_grid.count():
+            item = self._results_grid.takeAt(0)
+            if item.widget():
+                item.widget().hide()
+                item.widget().deleteLater()
+        results = None
+        if self._session_path:
+            try:
+                results = load_static_results(Path(self._session_path).parent, self._loaded_py_path)
+            except Exception:
+                logger.warning("Could not read static calibration results", exc_info=True)
+        self._static_results = results
+        self._copy_results_btn.setEnabled(results is not None)
+        if results is None:
+            self._results_source_lbl.setText("No calibrated Static_*.py file was found for this session.")
+            return
+        self._results_source_lbl.setText(f"Source: {results.source}")
+        self._results_source_lbl.setToolTip(str(results.source))
+
+        def cell(text: str, row: int, col: int, *, bold=False, muted=False, align=Qt.AlignLeft) -> None:
+            lbl = QLabel(text)
+            lbl.setFont(QFont(FONT_FAMILY, FONT_SIZE_CAPTION if muted else FONT_SIZE_BODY,
+                              QFont.Bold if bold else QFont.Normal))
+            if muted:
+                lbl.setStyleSheet("color: #64748B; letter-spacing: 0.5px;")
+            lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            self._results_grid.addWidget(lbl, row, col, alignment=align | Qt.AlignVCenter)
+
+        row = 0
+        for group in results.groups:
+            if row:
+                spacer = QFrame()
+                spacer.setFixedHeight(1)
+                spacer.setStyleSheet("background-color: #E2E8F0; border: none;")
+                self._results_grid.addWidget(spacer, row, 0, 1, 4)
+                row += 1
+            cell(group.title.upper(), row, 0, bold=True, muted=True)
+            cell("LEFT", row, 1, bold=True, muted=True)
+            cell("RIGHT", row, 2, bold=True, muted=True)
+            cell("UNIT", row, 3, bold=True, muted=True)
+            row += 1
+            for m in group.rows:
+                cell(m.name, row, 0)
+                if m.right == "":  # single (bilateral) value spans both side columns
+                    lbl = QLabel(m.left)
+                    lbl.setFont(QFont(FONT_FAMILY, FONT_SIZE_BODY, QFont.DemiBold))
+                    lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
+                    self._results_grid.addWidget(lbl, row, 1, 1, 2, Qt.AlignLeft | Qt.AlignVCenter)
+                else:
+                    cell(m.left, row, 1, bold=True)
+                    cell(m.right, row, 2, bold=True)
+                cell(m.unit, row, 3, muted=True)
+                row += 1
+
+    def _copy_static_results(self) -> None:
+        from PySide6.QtWidgets import QApplication
+        from app.services.static_results import results_as_text
+
+        if self._static_results is not None:
+            QApplication.clipboard().setText(results_as_text(self._static_results))
+            self._copy_results_btn.setText("Copied ✓")
+            QTimer.singleShot(1500, lambda: self._copy_results_btn.setText("Copy table"))
 
     def _on_error(self, err_msg: str) -> None:
         self._live_status.setText("● Error")

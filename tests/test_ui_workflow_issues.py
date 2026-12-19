@@ -88,3 +88,59 @@ def test_sidebar_dynamic_analysis_without_static_session_just_opens(window, monk
     window._sidebar.page_selected.emit("dynamic_analysis")
     assert loaded == []
     assert window._pages.currentWidget() is window._dynamic_page
+
+
+CALIBRATED_PY = """self.valueBodyMass = '50.0'
+self.valueHeight = '1.625'
+self.valueLeftLegLength = '0.990'
+self.valueRightLegLength = '0.980'
+# Transformation Matrices
+self.valueLeftHipCenterPelvis = np.array([-49.0,93.0,-86.0])
+self.valueRightHipCenterPelvis = np.array([-49.0,-93.0,-86.0])
+self.valueLeftTibialTorsion =  '30.73 Ext'
+self.valueEPelvisAnatRelTech = np.array([[1.0,0.0,0.0],[0.0,1.0,0.0],[0.0,0.0,1.0]])
+self.valueLeftEThighAnatRelTech = np.array([[0.0,-1.0,0.0],[1.0,0.0,0.0],[0.0,0.0,1.0]])
+"""
+
+
+def test_static_results_are_parsed_without_executing(tmp_path):
+    from app.services.static_results import load_static_results, results_as_text
+    (tmp_path / "Static_BF_X.py").write_text(CALIBRATED_PY + "import os; os.remove('x')\n")
+    results = load_static_results(tmp_path)
+    rows = {r.name: r for g in results.groups for r in g.rows}
+    assert rows["Height"].left == "1625"
+    assert (rows["Leg length"].left, rows["Leg length"].right) == ("990", "980")
+    assert rows["Distance between hip centres"].left == "186.0"
+    assert rows["Tibial torsion"].left == "30.73 Ext"
+    assert rows["Thigh"].left == "90.0"
+    assert "Hip centre in pelvis" in results_as_text(results)
+
+
+def test_uncalibrated_static_file_is_ignored(tmp_path):
+    from app.services.static_results import load_static_results
+    (tmp_path / "Static_BF_X.py").write_text("self.valueBodyMass = '50.0'\n")
+    assert load_static_results(tmp_path) is None
+
+
+def test_completion_marks_static_done_and_refreshes_open_dynamic_page(window, tmp_path):
+    xml = make_session(tmp_path)
+    window._dynamic_page.load_session(str(xml))  # opened before calibration exists
+    assert window._dynamic_page._calib_status_label.text() == "Static calibration required"
+    (xml.parent / "Static_BF_Jane.py").write_text(CALIBRATED_PY)
+    window._static_page._session_path = str(xml)
+    window._static_page._filename = "Static 1.qtm"
+    window._static_page.calibration_completed.emit(str(xml))
+    assert "static_analysis" in window._workflow_bar._completed_stages
+    assert "Ready" in window._dynamic_page._calib_status_label.text()
+
+
+def test_static_page_select_patient_button_opens_patients(window):
+    window._static_page._select_patient_btn.click()
+    assert window._pages.currentWidget() is window._patients
+
+
+def test_choosing_static_session_shows_session_on_overview(window, tmp_path):
+    xml = make_session(tmp_path)
+    window._on_calibration_session_selected(str(xml))
+    assert window._dashboard.session_card._value_label.text() == "2026-11-17_1"
+    assert window._dashboard.trials_card._value_label.text() == "2"

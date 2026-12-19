@@ -34,6 +34,12 @@ SAMPLE_DIR = next((d for d in _candidates if (d / "Dynamic 1.qtm").is_file()), _
 SAMPLE_SESSION_XML = str(SAMPLE_DIR / "session.xml")
 SAMPLE_QTM_FILE = str(SAMPLE_DIR / "Dynamic 1.qtm")
 
+import pytest as _pytest
+if not Path(SAMPLE_DIR).is_dir():
+    # The sample session these tests were written for is no longer in Data/. Do not point
+    # them at another real patient folder: some of them write events into its files.
+    _pytest.skip("Sample session missing: " + str(SAMPLE_DIR), allow_module_level=True)
+
 
 def test_service_initialization():
     """Verify GaitProcessingService initializes with correct defaults."""
